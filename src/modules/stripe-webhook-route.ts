@@ -17,7 +17,8 @@ type VerificaFn = (
 
 type ProcessaFn = (
   event: any,
-  db: any
+  db: any,
+  env?: any
 ) => Promise<{ success: boolean; message: string }>
 
 export interface StripeWebhookDeps {
@@ -71,6 +72,8 @@ export const COLONNE_PAGAMENTO_PROFORMA: ReadonlyArray<{ nome: string; def: stri
   { nome: 'payment_intent_id', def: 'TEXT' },
   { nome: 'paid_at', def: 'TEXT' },
   { nome: 'stripe_payment_link', def: 'TEXT' },
+  // marcatore "email di configurazione gia' inviata": una sola volta per proforma (vedi stripe-webhook-handler.ts)
+  { nome: 'config_email_sent_at', def: 'TEXT' },
 ]
 
 export async function assicuraColonnaPaymentIntent(db: any): Promise<void> {
@@ -162,13 +165,13 @@ export async function handleStripeWebhook(
   let processEvent = deps.processEvent
   if (!processEvent) {
     const { StripeWebhookHandler } = await import('./stripe-webhook-handler')
-    processEvent = (ev, d) => StripeWebhookHandler.processWebhook(ev, d)
+    processEvent = (ev, d, e) => StripeWebhookHandler.processWebhook(ev, d, e)
   }
 
   let result: { success: boolean; message: string }
   try {
     if (event.type === 'payment_intent.succeeded') await assicuraColonnaPaymentIntent(db)
-    result = await processEvent(event, db)
+    result = await processEvent(event, db, env)
   } catch (errore) {
     console.error('❌ [WEBHOOK] Errore handler Stripe:', String(errore))
     return esci(

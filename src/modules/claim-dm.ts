@@ -22,6 +22,16 @@ export const BLOCCHI = [
   'EC-07', 'EC-08', 'EC-09', 'EC-10', 'EC-11', 'EC-12',
 ] as const
 
+/**
+ * Allowlist di sincronizzazione verso la landing: SOLO i blocchi mappati sul sito (EC-01..06, EC-12).
+ * EC-07..EC-11 non esistono sulla landing (decisione del titolare: non si creano) e restano in attesa della validazione
+ * del consulente: restano gestibili dal pannello CRM (BLOCCHI) ma non vengono ne' spinti ne' serviti alla riconciliazione,
+ * cosi' la riconciliazione da' 7/7 senza rifiuti 404. Per aggiungerne uno in futuro basta inserirlo qui.
+ */
+export const BLOCCHI_SINCRONIZZATI = [
+  'EC-01', 'EC-02', 'EC-03', 'EC-04', 'EC-05', 'EC-06', 'EC-12',
+] as const
+
 export const STATO_DEFAULT: Stato = 'ORIGINALE'
 
 export interface StatoBlocchi {
@@ -113,10 +123,10 @@ export function statoEffettivo(s: StatoBlocchi, blockId: string): Stato {
   return isStato(v) ? v : s.stato_globale
 }
 
-/** Eventi da inviare alla landing (uno per blocco, stato effettivo). */
+/** Eventi da inviare alla landing (uno per blocco SINCRONIZZATO, stato effettivo). */
 export function eventiDaStato(s: StatoBlocchi, updatedAt?: string | null): EventoLanding[] {
   const ts = isIso(updatedAt) ? updatedAt! : new Date().toISOString()
-  return BLOCCHI.map(b => ({
+  return BLOCCHI_SINCRONIZZATI.map(b => ({
     block_id: b,
     stato: statoEffettivo(s, b),
     updated_at: ts,

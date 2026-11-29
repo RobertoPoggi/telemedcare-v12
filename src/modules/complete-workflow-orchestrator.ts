@@ -584,7 +584,10 @@ export async function processPayment(
     // 3.4: Invia email configurazione post-pagamento SOLO se:
     //       - pagamento unico (non rateizzazione), OPPURE
     //       - rateizzazione e tutte le rate sono pagate
-    let deveInviareEmailConfig = !isRateizzazione
+    // Carta a saldo unico: l'email di configurazione la manda SOLO il webhook Stripe (una volta per proforma),
+    // vedi modules/pagamento-carta.ts. Qui si registra il pagamento e basta.
+    const emailDelegataAlWebhook = !!ctx.paymentData.emailDelegataAlWebhook
+    let deveInviareEmailConfig = !isRateizzazione && !emailDelegataAlWebhook
     if (isRateizzazione && numeroRata) {
       try {
         const rateCheck = await ctx.db.prepare(`
@@ -629,7 +632,9 @@ export async function processPayment(
       result.success = true
       result.message = deveInviareEmailConfig
         ? 'Pagamento registrato, email configurazione inviata'
-        : `Rata ${numeroRata} registrata come pagata`
+        : emailDelegataAlWebhook
+          ? 'Pagamento registrato (email di configurazione: la invia il webhook Stripe)'
+          : `Rata ${numeroRata} registrata come pagata`
       result.data = {
         paymentId: paymentResult.paymentId,
         codiceCliente,
@@ -650,7 +655,7 @@ export async function processPayment(
     }
 
     // Aggiorna status lead (solo se non rateizzazione con rate ancora in sospeso)
-    if (!isRateizzazione || deveInviareEmailConfig) {
+    if ((!isRateizzazione || deveInviareEmailConfig) && !emailDelegataAlWebhook) {
       await updateLeadStatus(ctx.db, ctx.leadData.id, 'PAYMENT_RECEIVED')
     }
 

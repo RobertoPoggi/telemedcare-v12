@@ -25,12 +25,19 @@ build('src/modules/proforma-generator.ts', 'proforma.mjs')
 build('src/modules/stripe-carta.ts', 'carta.mjs')
 build('src/modules/payment-manager.ts', 'pm.mjs')
 build('src/modules/stripe-webhook-route.ts', 'route-bundle.mjs')
+build('src/modules/pagamento-carta.ts', 'pcarta.mjs')
 const { createStripeService, createProformaPaymentLink } = await import(pathToFileURL(join(dir, 'stripe.mjs')).href)
 const { StripeWebhookHandler } = await import(pathToFileURL(join(dir, 'handler.mjs')).href)
 const { ProformaGenerator } = await import(pathToFileURL(join(dir, 'proforma.mjs')).href)
 const { statoCartaStripe, totaleProformaIvaInclusa } = await import(pathToFileURL(join(dir, 'carta.mjs')).href)
 const { createStripePaymentIntent } = await import(pathToFileURL(join(dir, 'pm.mjs')).href)
 const { handleStripeWebhook } = await import(pathToFileURL(join(dir, 'route-bundle.mjs')).href)
+const { decidiPercorsoPagamento, isCartaSaldoUnico, webhookGiaElaborato } = await import(pathToFileURL(join(dir, 'pcarta.mjs')).href)
+
+// Nessuna rete nei test: l'invio dell'email di configurazione e' un registratore (di default riesce).
+const emailInviate = []
+let esitoEmail = { success: true }
+StripeWebhookHandler.emailConfigSender = async (lead) => { emailInviate.push(lead.id); return esitoEmail }
 
 function conFetchFinto(fn) {
   const originale = globalThis.fetch
@@ -75,7 +82,7 @@ function dbSqlite({ conColonne = false, conProforma = true } = {}) {
     const m = readFileSync('migrations/0031_fix_proforma_id_autoincrement.sql', 'utf8')
     const create = m.slice(m.indexOf('CREATE TABLE proforma ('))
     raw.exec(create.slice(0, create.indexOf(');') + 2))
-    if (conColonne) raw.exec('ALTER TABLE proforma ADD COLUMN payment_intent_id TEXT; ALTER TABLE proforma ADD COLUMN paid_at TEXT; ALTER TABLE proforma ADD COLUMN stripe_payment_link TEXT;')
+    if (conColonne) raw.exec('ALTER TABLE proforma ADD COLUMN payment_intent_id TEXT; ALTER TABLE proforma ADD COLUMN paid_at TEXT; ALTER TABLE proforma ADD COLUMN stripe_payment_link TEXT; ALTER TABLE proforma ADD COLUMN config_email_sent_at TEXT;')
   }
   raw.exec(`CREATE TABLE leads (id TEXT PRIMARY KEY, status TEXT, email TEXT, updated_at TEXT);
             CREATE TABLE contracts (id TEXT PRIMARY KEY, leadId TEXT, codice_contratto TEXT);
@@ -83,7 +90,7 @@ function dbSqlite({ conColonne = false, conProforma = true } = {}) {
             CREATE TABLE system_settings (key TEXT, value TEXT);`)
   raw.exec(`INSERT INTO leads VALUES ('L1','CONTRACT_SIGNED','mario@example.com',NULL);
             INSERT INTO contracts VALUES ('C1','L1','CTR-2026-001');`)
-  const prepare = sql => { let a = []; const o = { bind: (...x) => { a = x; return o }, first: async () => raw.prepare(sql).get(...a) ?? null, all: async () => ({ results: raw.prepare(sql).all(...a) }), run: async () => { const r = raw.prepare(sql).run(...a); return { success: true, meta: { last_row_id: Number(r.lastInsertRowid) } } } }; return o }
+  const prepare = sql => { let a = []; const o = { bind: (...x) => { a = x; return o }, first: async () => raw.prepare(sql).get(...a) ?? null, all: async () => ({ results: raw.prepare(sql).all(...a) }), run: async () => { const r = raw.prepare(sql).run(...a); return { success: true, meta: { last_row_id: Number(r.lastInsertRowid), changes: Number(r.changes) } } } }; return o }
   return { raw, prepare }
 }
 const inserisciProforma = db => db.raw.exec(`INSERT INTO proforma (contract_id, leadId, numero_proforma, status) VALUES ('C1','L1','PF-202611-ABC123','SENT')`)
@@ -141,12 +148,12 @@ test('stati webhook failed/canceled -> FAILED/CANCELED maiuscolo come il resto d
 execFileSync('npx', ['--yes', 'esbuild', 'src/modules/stripe-webhook-route.ts', '--format=esm', '--platform=node', '--outfile=' + join(dir, 'route.mjs')], { stdio: 'pipe' })
 const { assicuraColonnaPaymentIntent } = await import(pathToFileURL(join(dir, 'route.mjs')).href)
 
-test('guardia schema: aggiunge le 3 colonne a proforma solo se mancano, poi il webhook reale funziona; seconda chiamata no-op', async () => {
+test('guardia schema: aggiunge le 4 colonne a proforma solo se mancano, poi il webhook reale funziona; seconda chiamata no-op', async () => {
   const db = dbSqlite({ conColonne: false }); inserisciProforma(db)
   await assicuraColonnaPaymentIntent(db)
   await assicuraColonnaPaymentIntent(db) // idempotente
   const cols = db.raw.prepare('PRAGMA table_info(proforma)').all().map(c => c.name)
-  for (const n of ['payment_intent_id', 'paid_at', 'stripe_payment_link']) assert.equal(cols.filter(c => c === n).length, 1, n)
+  for (const n of ['payment_intent_id', 'paid_at', 'stripe_payment_link', 'config_email_sent_at']) assert.equal(cols.filter(c => c === n).length, 1, n)
   const r = await StripeWebhookHandler.processWebhook(evento({ proforma_number: 'PF-202611-ABC123', contract_code: 'CTR-2026-001' }), db)
   assert.equal(r.success, true, r.error)
   assert.equal(db.raw.prepare("SELECT status FROM proforma WHERE numero_proforma='PF-202611-ABC123'").get().status, 'PAID')
@@ -301,4 +308,111 @@ test('GIRO COMPLETO: Payment Intent -> webhook firmato HMAC -> 200 -> proforma P
   const rifiutato = await handleStripeWebhook(corpo, `t=${ts},v1=${'0'.repeat(64)}`, { STRIPE_WEBHOOK_SECRET: SEGRETO }, db2)
   assert.equal(rifiutato.status, 400)
   assert.equal(db2.raw.prepare("SELECT status FROM leads WHERE id='L1'").get().status, 'CONTRACT_SIGNED')
+})
+
+// ============================================================================
+// DECISIONE TITOLARE: il WEBHOOK comanda. Email di configurazione solo dal webhook, una volta per proforma.
+// ============================================================================
+const reset = () => { emailInviate.length = 0; esitoEmail = { success: true } }
+const NUM = 'PRF202611-57YV'
+const dbPronto = () => {
+  const db = dbSqlite({ conColonne: true })
+  db.raw.exec(readFileSync('migrations/0109_create_stripe_webhook_events.sql', 'utf8'))
+  db.raw.exec(`CREATE TABLE payments (id TEXT PRIMARY KEY, proforma_id TEXT, stripe_payment_intent_id TEXT, status TEXT)`)
+  db.raw.exec(`INSERT INTO proforma (contract_id, leadId, numero_proforma, status, prezzo_totale) VALUES ('C1','L1','${NUM}','SENT',840)`)
+  return db
+}
+const consegna = async (db, idEvento = 'evt_1', pi = 'pi_1', extra = {}) => {
+  const SEG = 'whsec_t'
+  const corpo = JSON.stringify({ id: idEvento, type: 'payment_intent.succeeded', livemode: false, created: 0, data: { object: { id: pi, amount: 84000, metadata: { proforma_number: NUM, contract_code: 'CTR-2026-001', ...extra } } } })
+  const ts = Math.floor(Date.now() / 1000)
+  // il bundle della rotta ha una sua copia del handler: si passa quella con il registratore email (nessuna rete)
+  return handleStripeWebhook(corpo, `t=${ts},v1=${createHmac('sha256', SEG).update(`${ts}.${corpo}`).digest('hex')}`, { STRIPE_WEBHOOK_SECRET: SEG }, db,
+    { processEvent: (ev, d, e) => StripeWebhookHandler.processWebhook(ev, d, e) })
+}
+
+test('webhook: l\'email di configurazione parte UNA volta; consegna ripetuta dello stesso evento non rimanda nulla', async () => {
+  reset(); const db = dbPronto()
+  assert.equal((await consegna(db)).status, 200)
+  assert.deepEqual(emailInviate, ['L1'])
+  assert.ok(db.raw.prepare(`SELECT config_email_sent_at FROM proforma WHERE numero_proforma='${NUM}'`).get().config_email_sent_at)
+  const seconda = await consegna(db)
+  assert.equal(seconda.status, 200); assert.equal(seconda.body.success, true)
+  assert.match(seconda.body.message, /gia' inviata/)
+  assert.equal(emailInviate.length, 1, 'nessun secondo invio')
+})
+
+test('webhook: un secondo evento (altro event id e altro payment_intent) per la stessa proforma non rimanda l\'email', async () => {
+  reset(); const db = dbPronto()
+  await consegna(db, 'evt_A', 'pi_A'); await consegna(db, 'evt_B', 'pi_B')
+  assert.equal(emailInviate.length, 1)
+})
+
+test('webhook: se l\'invio fallisce il marcatore si libera e la riconsegna di Stripe riprova (poi una volta sola)', async () => {
+  reset(); const db = dbPronto()
+  esitoEmail = { success: false, error: 'provider giu' }
+  const r1 = await consegna(db)
+  assert.equal(r1.status, 200); assert.match(r1.body.message, /NON inviata/)
+  assert.equal(db.raw.prepare(`SELECT config_email_sent_at FROM proforma WHERE numero_proforma='${NUM}'`).get().config_email_sent_at, null)
+  assert.equal(db.raw.prepare("SELECT status FROM proforma WHERE numero_proforma='" + NUM + "'").get().status, 'PAID', 'il pagamento resta registrato')
+  esitoEmail = { success: true }
+  await consegna(db, 'evt_retry'); await consegna(db, 'evt_retry2')
+  assert.equal(emailInviate.length, 2, 'un tentativo fallito + uno riuscito, nessuno oltre')
+})
+
+test('webhook: pagamento di una RATA (metadata numero_rata) non chiude la proforma e non manda email (resta a /api/payments)', async () => {
+  reset(); const db = dbPronto()
+  const r = await consegna(db, 'evt_rata', 'pi_rata', { numero_rata: '2' })
+  assert.equal(r.status, 200); assert.equal(r.body.success, true)
+  assert.equal(emailInviate.length, 0)
+  assert.equal(db.raw.prepare(`SELECT status FROM proforma WHERE numero_proforma='${NUM}'`).get().status, 'SENT')
+  assert.equal(db.raw.prepare("SELECT status FROM leads WHERE id='L1'").get().status, 'CONTRACT_SIGNED')
+})
+
+test('guard /api/payments: bonifico manuale e rate -> percorso invariato (nessuna delega al webhook)', async () => {
+  const db = dbPronto(); const pf = { numero_proforma: NUM, status: 'SENT' }
+  assert.equal(await decidiPercorsoPagamento(db, pf, { metodoPagamento: 'bonifico_bancario' }), 'altro')
+  assert.equal(await decidiPercorsoPagamento(db, pf, { metodoPagamento: 'stripe', stripePaymentIntentId: 'pi_1', numeroRata: 2 }), 'altro')
+  assert.equal(isCartaSaldoUnico({ metodoPagamento: 'stripe' }), false, 'senza payment intent non e carta riconoscibile')
+})
+
+test('guard /api/payments: webhook GIA elaborato (traccia in stripe_webhook_events) -> solo riga payments, niente email ne stati', async () => {
+  reset(); const db = dbPronto()
+  await consegna(db) // il webhook chiude la pratica e lascia traccia
+  const pf = db.raw.prepare(`SELECT * FROM proforma WHERE numero_proforma='${NUM}'`).get()
+  assert.equal(await decidiPercorsoPagamento(db, pf, { metodoPagamento: 'stripe', stripePaymentIntentId: 'pi_1' }), 'carta_webhook_gia_elaborato')
+})
+
+test('guard /api/payments: traccia SOLO nel registro eventi (proforma non ancora PAID) -> riconosciuto lo stesso', async () => {
+  const db = dbPronto()
+  db.raw.exec(`INSERT INTO stripe_webhook_events (event_id, event_type, esito, http_status, message) VALUES ('evt_x','payment_intent.succeeded','ok',200,'Pagamento completato per proforma ${NUM}. Email configurazione inviata.')`)
+  const pf = db.raw.prepare(`SELECT * FROM proforma WHERE numero_proforma='${NUM}'`).get()
+  assert.equal(await webhookGiaElaborato(db, pf), true)
+  // un evento di un'ALTRA proforma o con esito errore non conta
+  const db2 = dbPronto()
+  db2.raw.exec(`INSERT INTO stripe_webhook_events (event_id, event_type, esito, http_status, message) VALUES ('e1','payment_intent.succeeded','ok',200,'Pagamento completato per proforma PRF999999-ZZZZ.'), ('e2','payment_intent.succeeded','errore_handler',200,'Pagamento completato per proforma ${NUM}.')`)
+  assert.equal(await webhookGiaElaborato(db2, db2.raw.prepare(`SELECT * FROM proforma WHERE numero_proforma='${NUM}'`).get()), false)
+})
+
+test('guard /api/payments: webhook non ancora arrivato -> percorso senza email (carta_attesa_webhook); stessa transazione gia registrata -> idempotente', async () => {
+  const db = dbPronto(); const pf = db.raw.prepare(`SELECT * FROM proforma WHERE numero_proforma='${NUM}'`).get()
+  const body = { metodoPagamento: 'stripe', stripePaymentIntentId: 'pi_77' }
+  assert.equal(await decidiPercorsoPagamento(db, pf, body), 'carta_attesa_webhook')
+  db.raw.exec("INSERT INTO payments (id, proforma_id, stripe_payment_intent_id, status) VALUES ('PAY1','1','pi_77','COMPLETED')")
+  assert.equal(await decidiPercorsoPagamento(db, pf, body), 'carta_gia_registrata')
+})
+
+test('guard /api/payments: errore di lettura del registro -> mai bloccare il pagamento (percorso senza email)', async () => {
+  const pf = { numero_proforma: NUM, status: 'SENT' }
+  const dbRotto = { prepare() { throw new Error('D1 giu') } }
+  assert.equal(await decidiPercorsoPagamento(dbRotto, pf, { metodoPagamento: 'stripe', stripePaymentIntentId: 'pi_1' }), 'carta_attesa_webhook')
+})
+
+test('CODICE: /api/payments usa il guard e l\'orchestrator rispetta emailDelegataAlWebhook (niente email, niente PAYMENT_RECEIVED)', () => {
+  const idx = readFileSync('src/index.tsx', 'utf8')
+  assert.match(idx, /decidiPercorsoPagamento\(c\.env\.DB, proforma/)
+  assert.match(idx, /emailDelegataAlWebhook: percorsoPagamento === 'carta_attesa_webhook'/)
+  const orc = readFileSync('src/modules/complete-workflow-orchestrator.ts', 'utf8')
+  assert.match(orc, /let deveInviareEmailConfig = !isRateizzazione && !emailDelegataAlWebhook/)
+  assert.match(orc, /&& !emailDelegataAlWebhook\) \{\s*await updateLeadStatus/)
 })

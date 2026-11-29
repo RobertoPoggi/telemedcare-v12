@@ -10,7 +10,18 @@
  */
 
 import { StripeService } from './stripe-service'
-import { EmailService } from './email-service'
+
+/*
+ * REGOLA (decisione del titolare, Fase 2-bis): per i pagamenti con CARTA il webhook e' l'UNICA fonte di verita'.
+ *  - proforma PAID, lead PAYMENT_COMPLETED, email di configurazione e copia al commercialista partono SOLO da qui;
+ *  - una sola volta per proforma (marcatore proforma.config_email_sent_at, preso in modo atomico: le consegne ripetute
+ *    di Stripe non rimandano nulla);
+ *  - POST /api/payments, per la carta, registra solo la riga in `payments` e non manda email (vedi pagamento-carta.ts);
+ *  - le RATE (metadata numero_rata) restano a /api/payments: il webhook non le chiude come saldo.
+ *
+ * PROMEMORIA DocuSign: se un giorno DocuSign verra' attivato, i clienti che pagano con BONIFICO non devono ricevere
+ * link Stripe automatici (vedi docusign-webhook-handler.ts).
+ */
 
 export interface StripeWebhookEvent {
   id: string
@@ -31,7 +42,8 @@ export class StripeWebhookHandler {
    */
   static async processWebhook(
     event: StripeWebhookEvent,
-    db: any
+    db: any,
+    env?: any
   ): Promise<{ success: boolean; message: string; error?: string }> {
     
     console.log(`🔔 [STRIPE-WEBHOOK] Ricevuto evento: ${event.type}`)
@@ -39,7 +51,7 @@ export class StripeWebhookHandler {
     try {
       switch (event.type) {
         case 'payment_intent.succeeded':
-          return await this.handlePaymentSuccess(event.data.object, db)
+          return await this.handlePaymentSuccess(event.data.object, db, env)
         
         case 'payment_intent.payment_failed':
           return await this.handlePaymentFailed(event.data.object, db)
@@ -76,7 +88,8 @@ export class StripeWebhookHandler {
    */
   private static async handlePaymentSuccess(
     paymentIntent: any,
-    db: any
+    db: any,
+    env?: any
   ): Promise<{ success: boolean; message: string; error?: string }> {
     
     const paymentIntentId = paymentIntent.id
@@ -95,6 +108,12 @@ export class StripeWebhookHandler {
       }
       
       console.log(`📄 [STRIPE-WEBHOOK] Proforma: ${proformaNumber} | Contratto: ${contractCode}`)
+
+      // Pagamento di una RATA: non e' il saldo. Lo gestisce /api/payments (rate_pagamento); qui non si chiude nulla.
+      if (metadata.numero_rata) {
+        console.log(`ℹ️ [STRIPE-WEBHOOK] Rata ${metadata.numero_rata} di ${proformaNumber}: gestita da /api/payments, il webhook non chiude la proforma`)
+        return { success: true, message: `Rata ${metadata.numero_rata} di ${proformaNumber}: gestita da /api/payments` }
+      }
       
       // 2. Aggiorna stato proforma
       // Tabella reale in produzione: `proforma` (singolare). `proformas` (migration 0003) non esiste in D1.
@@ -140,18 +159,28 @@ export class StripeWebhookHandler {
       
       console.log(`✅ [STRIPE-WEBHOOK] Lead ${lead.id} aggiornato: PAYMENT_COMPLETED`)
       
-      // 5. Invia email configurazione per raccolta dati
-      const emailResult = await this.sendConfigurationEmail(lead, db)
-      
-      if (!emailResult.success) {
-        console.error('❌ [STRIPE-WEBHOOK] Errore invio email configurazione:', emailResult.error)
-        // Non blocchiamo il workflow, solo log
-      }
-      
-      // 5.5 Invia proforma al commercialista (se configurato)
-      const commercialistaResult = await this.sendProformaToAccountant(proformaNumber, lead, db)
-      if (commercialistaResult.sent) {
-        console.log(`✅ [STRIPE-WEBHOOK] Proforma inviata al commercialista: ${commercialistaResult.email}`)
+      // 5. Notifiche post-pagamento: UNA SOLA VOLTA per proforma.
+      // Il marcatore si prende con un UPDATE condizionato (atomico): se Stripe riconsegna lo stesso evento,
+      // o ne arriva un altro per la stessa proforma, il secondo giro non trova la riga libera e non invia nulla.
+      const primoGiro = await this.prendiMarcatoreNotifiche(db, proformaNumber)
+      let emailInviata = false
+      if (!primoGiro) {
+        console.log(`ℹ️ [STRIPE-WEBHOOK] Notifiche gia' inviate per ${proformaNumber}: nessun invio ripetuto`)
+      } else {
+        // 5.1 Email configurazione per raccolta dati (stessa funzione e stesso template del workflow, link con token reale)
+        const emailResult = await this.sendConfigurationEmail(lead, db, env)
+        emailInviata = emailResult.success
+        if (!emailResult.success) {
+          console.error('❌ [STRIPE-WEBHOOK] Errore invio email configurazione:', emailResult.error)
+          // L'invio non e' riuscito: si libera il marcatore, cosi' una nuova consegna dell'evento puo' riprovare.
+          await this.rilasciaMarcatoreNotifiche(db, proformaNumber)
+        } else {
+          // 5.2 Invia proforma al commercialista (se configurato)
+          const commercialistaResult = await this.sendProformaToAccountant(proformaNumber, lead, db)
+          if (commercialistaResult.sent) {
+            console.log(`✅ [STRIPE-WEBHOOK] Proforma inviata al commercialista: ${commercialistaResult.email}`)
+          }
+        }
       }
       
       // 6. TODO: Genera DDT automatico
@@ -162,7 +191,9 @@ export class StripeWebhookHandler {
       
       return {
         success: true,
-        message: `Pagamento completato per proforma ${proformaNumber}. Email configurazione inviata.`
+        message: primoGiro
+          ? `Pagamento completato per proforma ${proformaNumber}. Email configurazione ${emailInviata ? 'inviata' : 'NON inviata (errore, vedi log)'}.`
+          : `Pagamento completato per proforma ${proformaNumber}. Email configurazione gia' inviata in precedenza.`
       }
       
     } catch (error) {
@@ -176,72 +207,71 @@ export class StripeWebhookHandler {
   }
   
   /**
-   * Invia email configurazione dopo pagamento
+   * Invio email di configurazione. Sostituibile nei test (nessuna rete); in produzione usa la STESSA funzione e lo stesso
+   * template del workflow (WorkflowEmailManager.inviaEmailConfigurazionePostPagamento: token reale in lead_completion_tokens,
+   * link /form-configurazione). Il vecchio codice puntava a un link inesistente (forms.ecura.it) e leggeva un `env` mai definito.
    */
+  static emailConfigSender: ((lead: any, env: any, db: any) => Promise<{ success: boolean; error?: string }>) | null = null
+
   private static async sendConfigurationEmail(
     lead: any,
-    db: any
+    db: any,
+    env?: any
   ): Promise<{ success: boolean; error?: string }> {
-    
     try {
       console.log(`📧 [STRIPE-WEBHOOK] Invio email configurazione a: ${lead.email}`)
-      
-      // 1. Carica template email_configurazione
-      const template = await db.prepare(`
-        SELECT html_content 
-        FROM document_templates 
-        WHERE name = 'email_configurazione' AND active = 1
-      `).first()
-      
-      if (!template) {
-        throw new Error('Template email_configurazione non trovato nel database')
+      let sender = this.emailConfigSender
+      if (!sender) {
+        const { inviaEmailConfigurazionePostPagamento } = await import('./workflow-email-manager')
+        sender = async (l, e, d) => {
+          const r: any = await inviaEmailConfigurazionePostPagamento(
+            {
+              id: l.id,
+              nomeRichiedente: l.nomeRichiedente,
+              cognomeRichiedente: l.cognomeRichiedente,
+              email: l.email,
+              telefono: l.telefono,
+              nomeAssistito: l.nomeAssistito,
+              cognomeAssistito: l.cognomeAssistito,
+              codiceCliente: l.codiceCliente || `CLI-${Date.now()}`,
+              servizio: l.servizio || 'eCura PRO',
+              piano: l.tipoServizio || 'BASE'
+            },
+            e,
+            d
+          )
+          return { success: r?.success === true, error: r?.success ? undefined : (r?.errors || []).join('; ') || 'invio non riuscito' }
+        }
       }
-      
-      // 2. Genera link form configurazione
-      // TODO: Link reale form ospitato o integrato nel sistema
-      const linkFormConfigura = `https://forms.ecura.it/configurazione/${lead.id}`
-      
-      // 3. Prepara variabili email
-      const variables = {
-        NOME_CLIENTE: lead.nome || 'Cliente',
-        COGNOME_CLIENTE: lead.cognome || '',
-        LINK_FORM_CONFIGURAZIONE: linkFormConfigura,
-        CODICE_CLIENTE: lead.id.substring(0, 12),
-        SERVIZIO: lead.servizio || 'PRO',
-        PIANO: lead.pacchetto || 'BASE',
-        DATA_PAGAMENTO: new Date().toLocaleDateString('it-IT')
-      }
-      
-      // 4. Renderizza email
-      const emailHtml = EmailService.renderTemplate(template.html_content, variables)
-      
-      // 5. Invia email
-      const emailResult = await EmailService.sendEmail({
-        to: lead.email,
-        from: env?.RESEND_FROM || 'info@ecura.it',
-        fromName: 'eCura - Medica GB',
-        subject: 'Configura il tuo SiDLY CARE - Benvenuto!',
-        html: emailHtml,
-        text: `Benvenuto! Completa la configurazione del tuo servizio eCura: ${linkFormConfigura}`
-      })
-      
-      if (emailResult.success) {
-        console.log(`✅ [STRIPE-WEBHOOK] Email configurazione inviata a ${lead.email}`)
-      } else {
-        console.error(`❌ [STRIPE-WEBHOOK] Errore invio email: ${emailResult.error}`)
-      }
-      
-      return emailResult
-      
+      const esito = await sender(lead, env, db)
+      if (esito.success) console.log(`✅ [STRIPE-WEBHOOK] Email configurazione inviata a ${lead.email}`)
+      else console.error(`❌ [STRIPE-WEBHOOK] Errore invio email: ${esito.error}`)
+      return esito
     } catch (error) {
       console.error('❌ [STRIPE-WEBHOOK] Errore sendConfigurationEmail:', error)
-      return {
-        success: false,
-        error: String(error)
-      }
+      return { success: false, error: String(error) }
     }
   }
-  
+
+  /** Prende il marcatore "notifiche inviate" in modo atomico. true = sono io a dover inviare; false = gia' inviate. */
+  private static async prendiMarcatoreNotifiche(db: any, proformaNumber: string): Promise<boolean> {
+    const r = await db.prepare(`
+      UPDATE proforma
+      SET config_email_sent_at = datetime('now')
+      WHERE numero_proforma = ? AND config_email_sent_at IS NULL
+    `).bind(proformaNumber).run()
+    return Number(r?.meta?.changes ?? 0) > 0
+  }
+
+  /** Libera il marcatore dopo un invio fallito, cosi' una nuova consegna dell'evento puo' riprovare. */
+  private static async rilasciaMarcatoreNotifiche(db: any, proformaNumber: string): Promise<void> {
+    try {
+      await db.prepare('UPDATE proforma SET config_email_sent_at = NULL WHERE numero_proforma = ?').bind(proformaNumber).run()
+    } catch (e) {
+      console.warn('⚠️ [STRIPE-WEBHOOK] Marcatore notifiche non rilasciato:', String(e))
+    }
+  }
+
   /**
    * Gestisce pagamento fallito
    */

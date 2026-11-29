@@ -63,6 +63,7 @@ import { generateReport } from './modules/seo-report-render'
 import { ReportAssertionError, GEO_ACTIVATION } from './modules/seo-report-engine'
 import * as SignatureManager from './modules/signature-manager'
 import * as PaymentManager from './modules/payment-manager'
+import { decidiPercorsoPagamento } from './modules/pagamento-carta'
 import * as ClientConfigurationManager from './modules/client-configuration-manager'
 import { calculatePrice } from './modules/pricing-calculator'
 import { isContractSigned, stripLockedIntestatario } from './modules/edit-lock'
@@ -10050,6 +10051,37 @@ app.post('/api/payments', async (c) => {
     }))
     
     // ============================================
+    // CARTA: il WEBHOOK Stripe comanda (decisione titolare). Vedi modules/pagamento-carta.ts.
+    //  - stessa transazione gia' registrata        -> nessuna azione (idempotente)
+    //  - webhook gia' elaborato (stripe_webhook_events / proforma PAID con payment_intent_id)
+    //                                              -> solo riga in `payments`, stati e email NON si toccano
+    //  - webhook non ancora arrivato               -> come prima, ma SENZA email di configurazione (la manda il webhook)
+    // Bonifico manuale e rate: percorso invariato.
+    // ============================================
+    const percorsoPagamento = await decidiPercorsoPagamento(c.env.DB, proforma, { metodoPagamento, stripePaymentIntentId, numeroRata })
+    console.log(`💳 [PAYMENT] percorso=${percorsoPagamento}`)
+    if (percorsoPagamento === 'carta_gia_registrata') {
+      return c.json({ success: true, message: 'Pagamento gia\' registrato', data: { percorso: percorsoPagamento, emailsSent: [] } })
+    }
+    if (percorsoPagamento === 'carta_webhook_gia_elaborato') {
+      const reg: any = await PaymentManager.registerPayment(c.env.DB, {
+        proformaId: String(proforma.id),
+        contractId: proforma.contract_id || '',
+        leadId: String(leadData.id),
+        importo,
+        metodoPagamento: 'STRIPE_CARD',
+        transactionId,
+        stripePaymentIntentId,
+      } as any)
+      if (!reg.success) return c.json({ success: false, error: reg.error || 'Errore registrazione pagamento' }, 400)
+      return c.json({
+        success: true,
+        message: 'Pagamento registrato (pratica gia\' chiusa dal webhook Stripe: nessuna email, nessun cambio di stato)',
+        data: { paymentId: reg.paymentId, percorso: percorsoPagamento, emailsSent: [] }
+      })
+    }
+
+    // ============================================
     // 🔥 NEW WORKFLOW ORCHESTRATOR - STEP 3: Pagamento
     // ============================================
     const workflowContext: WorkflowOrchestrator.WorkflowContext & { 
@@ -10085,6 +10117,7 @@ app.post('/api/payments', async (c) => {
         autoConfirm: autoConfirm || false,
         numeroRata: numeroRata || null,  // ✅ FIX: passa numeroRata all'orchestrator
         leadRateizzazione: !!(leadData as any).rateizzazione_attiva,
+        emailDelegataAlWebhook: percorsoPagamento === 'carta_attesa_webhook',
       }
     }
     

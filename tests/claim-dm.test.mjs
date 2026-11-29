@@ -66,7 +66,8 @@ test('stato di default è ORIGINALE e tutti i blocchi ereditano', async () => {
   assert.equal(Object.keys(s.blocchi).length, 12)
   for (const b of DM.BLOCCHI) assert.equal(s.blocchi[b], null)
   const ev = DM.eventiDaStato(s, s.updated_at)
-  assert.equal(ev.length, 12)
+  assert.equal(ev.length, 7, 'solo i 7 blocchi mappati sulla landing')
+  assert.deepEqual(ev.map(e => e.block_id), ['EC-01', 'EC-02', 'EC-03', 'EC-04', 'EC-05', 'EC-06', 'EC-12'])
   assert.ok(ev.every(e => e.stato === 'ORIGINALE'))
   assert.ok(ev.every(e => /^\d{4}-\d{2}-\d{2}T/.test(e.updated_at)))
 })
@@ -297,4 +298,15 @@ test('cattura: il log scrive solo esiti per blocco (nessun testo), la nota nel p
   assert.ok(cap && /EC-01:aggiornato EC-02:non_mappato EC-03:invariato/.test(cap[5]))
   const { readFileSync } = await import('node:fs')
   assert.match(readFileSync('src/modules/claim-dm-admin.ts', 'utf8'), /al primo giro \(o se i template cambiano\) la sincronizzazione porta in D1 il contenuto reale del sito \('vince il sito'\); da lì in poi il sito pubblicato segue D1: se D1 non cambia, il sito non cambia\./)
+})
+
+test('allowlist: EC-07..EC-11 restano nel pannello (12 blocchi) ma non vengono mai inviati/serviti alla landing', async () => {
+  assert.equal(DM.BLOCCHI.length, 12)
+  assert.deepEqual([...DM.BLOCCHI_SINCRONIZZATI], ['EC-01', 'EC-02', 'EC-03', 'EC-04', 'EC-05', 'EC-06', 'EC-12'])
+  const db = fakeDb([{ chiave: 'stato_globale', valore: 'TRANSITORIA', updated_at: '2026-11-26T10:00:00.000Z', updated_by: 'admin' },
+                     { chiave: 'EC-09', valore: 'AUTORIZZATA', updated_at: '2026-11-26T10:00:00.000Z', updated_by: 'admin' }])
+  const s = await DM.getStato(db)
+  assert.equal(s.blocchi['EC-09'], 'AUTORIZZATA', 'lo scostamento su EC-09 resta salvato nel CRM')
+  const ids = DM.eventiDaStato(s).map(e => e.block_id)
+  for (const b of ['EC-07', 'EC-08', 'EC-09', 'EC-10', 'EC-11']) assert.ok(!ids.includes(b), b + ' non deve partire')
 })
