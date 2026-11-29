@@ -18,6 +18,7 @@ import { getSettings, updateSetting, getSetting } from './modules/settings-api'
 // Import logica webhook Stripe (rotta isolata e testabile)
 import { handleStripeWebhook } from './modules/stripe-webhook-route'
 import { eseguiRimborsoCrm, infoRimborsiLead } from './modules/stripe-refund'
+import { registraRimborsoBonifico } from './modules/rimborso-bonifico'
 import { statoCartaStripe, totaleProformaIvaInclusa } from './modules/stripe-carta'
 
 // Import TeleMedCare V12.1 Modular Enterprise System - Deploy 2026-01-05 20:05 (Fix Puppeteer + CRUD completo)
@@ -12321,6 +12322,38 @@ app.post('/api/proforma/:id/refund', async (c) => {
     db: (c.env as any).DB, env: c.env,
     proformaRef: c.req.param('id'),
     importo: body?.importo, motivazione: body?.motivazione,
+    operatore: String(sessione?.username || (guard.via === 'api-key' ? 'api-key' : 'admin')).slice(0, 80),
+  })
+  return c.json(esito.body, esito.status as any)
+})
+
+// POST /api/admin/payments/:proformaId/manual-refund
+//   Rimborso BONIFICO (solo registrazione su D1, nessuna chiamata a Stripe, nessuna email al cliente).
+//   Protetta da ADMIN_SECRET_TOKEN. Body: { motivazione (obbligatoria), data_bonifico? (AAAA-MM-GG) }. Importo sempre totale.
+//   Se la proforma ha un payment_intent_id (carta) risponde 400 e suggerisce la rotta carta.
+app.post('/api/admin/payments/:proformaId/manual-refund', async (c) => {
+  let body: any = {}
+  try { body = await c.req.json() } catch { body = {} }
+  const esito = await registraRimborsoBonifico({
+    db: (c.env as any).DB,
+    proformaRef: c.req.param('proformaId'),
+    motivazione: body?.motivazione, dataBonifico: body?.data_bonifico, importo: body?.importo,
+    operatore: String(body?.operatore || 'admin-api').slice(0, 80),
+  })
+  return c.json(esito.body, esito.status as any)
+})
+
+// POST /api/proforma/:id/manual-refund - stesso handler per il pannello admin (cookie di sessione): solo ADMIN (o API_KEY).
+app.post('/api/proforma/:id/manual-refund', async (c) => {
+  const guard = checkAdminOrApiKey(c.req.header('Cookie'), c.req.header('Authorization'), (c.env as any).API_KEY)
+  if (!guard.ok) return c.json({ success: false, error: guard.error }, guard.status as any)
+  let body: any = {}
+  try { body = await c.req.json() } catch { body = {} }
+  const sessione: any = (c as any).get('user')
+  const esito = await registraRimborsoBonifico({
+    db: (c.env as any).DB,
+    proformaRef: c.req.param('id'),
+    motivazione: body?.motivazione, dataBonifico: body?.data_bonifico, importo: body?.importo,
     operatore: String(sessione?.username || (guard.via === 'api-key' ? 'api-key' : 'admin')).slice(0, 80),
   })
   return c.json(esito.body, esito.status as any)

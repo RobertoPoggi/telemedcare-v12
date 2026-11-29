@@ -319,7 +319,7 @@ export async function inviaEmailRimborsi(db: any, env: any, p: {
 // ---------------------------------------------------------------------------------------------
 // Rimborso dal CRM
 // ---------------------------------------------------------------------------------------------
-function riepilogoProforma(p: any) {
+export function riepilogoProforma(p: any) {
   return {
     id: p.id,
     numero_proforma: p.numero_proforma,
@@ -364,7 +364,7 @@ export async function eseguiRimborsoCrm(args: {
   const stato = String(proforma.status || '').toUpperCase()
   if (!paymentIntentId) {
     if (stato === 'PAID' || stato === STATO_RIMBORSATO || stato === STATO_RIMBORSATO_PARZIALE) {
-      return { status: 400, body: { success: false, error: MSG_BONIFICO } }
+      return { status: 400, body: { success: false, error: MSG_BONIFICO, suggerimento: 'Per registrare un rimborso già fatto via bonifico usa POST /api/admin/payments/:proformaId/manual-refund' } }
     }
     return { status: 409, body: { success: false, error: 'Proforma non pagata: nessun rimborso da effettuare' } }
   }
@@ -544,11 +544,13 @@ export async function infoRimborsiLead(db: any, leadId: string): Promise<EsitoHt
   for (const p of righe) {
     const stato = String(p.status || '').toUpperCase()
     const cartaPagata = !!p.payment_intent_id
-    const log: any[] = p.payment_intent_id
-      ? (await db.prepare(
-          'SELECT refund_id, importo_cents, operatore, motivazione, origine, stato_proforma, email_sent_at, created_at FROM refund_log WHERE payment_intent_id = ? ORDER BY id'
-        ).bind(p.payment_intent_id).all())?.results || []
-      : []
+    // carta: rimborsi del payment intent; bonifico: la registrazione manuale di questa proforma (origine manuale_bonifico)
+    const log: any[] = (await db.prepare(
+      `SELECT refund_id, importo_cents, operatore, motivazione, origine, stato_proforma, email_sent_at, created_at
+         FROM refund_log
+        WHERE (payment_intent_id = ? AND ? <> '') OR (proforma_id = ? AND origine = 'manuale_bonifico')
+        ORDER BY id`
+    ).bind(String(p.payment_intent_id || ''), String(p.payment_intent_id || ''), String(p.id)).all())?.results || []
     proforma.push({
       id: p.id,
       numero_proforma: p.numero_proforma,
@@ -556,6 +558,8 @@ export async function infoRimborsiLead(db: any, leadId: string): Promise<EsitoHt
       prezzo_totale: p.prezzo_totale,
       pagata_con_carta: cartaPagata,
       rimborsabile: cartaPagata && (stato === 'PAID' || stato === STATO_RIMBORSATO_PARZIALE),
+      // bonifico: solo registrazione D1 del rimborso totale gia' fatto a mano (nessuna chiamata a Stripe)
+      rimborsabile_bonifico: !cartaPagata && stato === 'PAID',
       paid_at: p.paid_at ?? null,
       refunded_at: p.refunded_at ?? null,
       refund_reason: p.refund_reason ?? null,

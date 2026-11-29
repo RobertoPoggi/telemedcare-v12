@@ -7422,11 +7422,12 @@ export const leads_dashboard = `<!DOCTYPE html>
                     let h = '<div class="border rounded-lg p-3 bg-gray-50 text-xs" data-proforma="' + escapeHtml(String(p.id)) + '">';
                     h += '<div class="flex justify-between items-center mb-1"><span class="font-semibold">Proforma ' + escapeHtml(p.numero_proforma || '-') + '</span>';
                     h += '<span class="px-2 py-0.5 rounded-full font-semibold ' + badge + '">' + label + '</span></div>';
-                    h += '<div class="text-gray-600">Metodo: ' + (p.pagata_con_carta ? 'Carta (Stripe)' : 'Bonifico (rimborso manuale, non gestito da qui)') + '</div>';
+                    h += '<div class="text-gray-600">Metodo: ' + (p.pagata_con_carta ? 'Carta (Stripe)' : 'Bonifico') + '</div>';
                     if (p.refunded_amount_cents) h += '<div class="text-gray-600">Rimborsato: <strong>' + eurCents(p.refunded_amount_cents) + '</strong>' + (p.refunded_at ? ' il ' + escapeHtml(String(p.refunded_at)) : '') + '</div>';
                     if (p.refund_reason) h += '<div class="text-gray-600">Motivazione: ' + escapeHtml(p.refund_reason) + '</div>';
                     (p.rimborsi || []).forEach(function (r) {
-                        h += '<div class="text-gray-600">Refund Stripe: <span class="font-mono">' + escapeHtml(r.refund_id) + '</span> - ' + eurCents(r.importo_cents) + ' (' + escapeHtml(r.origine === 'crm' ? 'da CRM' : 'da Dashboard Stripe') + (r.operatore ? ', ' + escapeHtml(r.operatore) : '') + ')</div>';
+                        const bon = r.origine === 'manuale_bonifico';
+                        h += '<div class="text-gray-600">' + (bon ? 'Rimborso bonifico (registrato a mano)' : 'Refund Stripe') + ': <span class="font-mono">' + escapeHtml(r.refund_id) + '</span> - ' + eurCents(r.importo_cents) + ' (' + escapeHtml(bon ? 'manuale bonifico' : (r.origine === 'crm' ? 'da CRM' : 'da Dashboard Stripe')) + (r.operatore ? ', ' + escapeHtml(r.operatore) : '') + ')</div>';
                     });
                     if (p.rimborsabile) {
                         h += '<div class="mt-2 pt-2 border-t">';
@@ -7437,11 +7438,45 @@ export const leads_dashboard = `<!DOCTYPE html>
                         h += '<button type="button" onclick="rimborsaProforma(\\'' + escapeHtml(String(p.id)) + '\\', \\'' + escapeHtml(String(leadId)) + '\\', this)" class="px-3 py-1 bg-red-600 text-white rounded hover:bg-red-700 font-medium">↩️ Rimborsa</button>';
                         h += '</div>';
                     }
+                    if (p.rimborsabile_bonifico) {
+                        h += '<div class="mt-2 pt-2 border-t">';
+                        h += '<div class="text-gray-500 mb-1">Pagamento con bonifico: qui si registra soltanto il rimborso già fatto a mano (importo totale, nessuna operazione su Stripe, nessuna email al cliente).</div>';
+                        h += '<label class="block text-gray-700 font-medium mb-1">Motivazione (obbligatoria)</label>';
+                        h += '<input type="text" maxlength="500" class="rimb-motivo w-full border border-gray-300 rounded px-2 py-1 mb-2" placeholder="Es. cliente non soddisfatto entro 30 giorni">';
+                        h += '<label class="block text-gray-700 font-medium mb-1">Data del bonifico di ritorno (facoltativa)</label>';
+                        h += '<input type="date" class="rimb-data border border-gray-300 rounded px-2 py-1 mb-2"> ';
+                        h += '<button type="button" onclick="registraRimborsoBonifico(\\'' + escapeHtml(String(p.id)) + '\\', \\'' + escapeHtml(String(leadId)) + '\\', this)" class="px-3 py-1 bg-orange-600 text-white rounded hover:bg-orange-700 font-medium">📝 Registra rimborso bonifico</button>';
+                        h += '</div>';
+                    }
                     return h + '</div>';
                 }).join('');
             } catch (e) {
                 box.innerHTML = '<p class="text-red-500 text-xs">Errore: ' + escapeHtml(String(e && e.message || e)) + '</p>';
             }
+        }
+
+        async function registraRimborsoBonifico(proformaId, leadId, btn) {
+            const card = btn.closest('[data-proforma]');
+            const motivo = (card.querySelector('.rimb-motivo').value || '').trim();
+            const dataB = (card.querySelector('.rimb-data').value || '').trim();
+            if (!motivo) { alert('Inserisci la motivazione del rimborso.'); return; }
+            // una sola conferma (nessun denaro si muove da qui: si registra un rimborso già fatto)
+            if (!confirm('Registrare il rimborso TOTALE via bonifico?\\n\\nMotivazione: ' + motivo + '\\nData bonifico: ' + (dataB || 'oggi') + '\\n\\nProforma, pagamento e lead passano a RIMBORSATO.')) return;
+            btn.disabled = true; btn.textContent = 'Registrazione...';
+            try {
+                const body = { motivazione: motivo };
+                if (dataB) body.data_bonifico = dataB;
+                const res = await fetch('/api/proforma/' + encodeURIComponent(proformaId) + '/manual-refund', {
+                    method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) { alert('❌ Registrazione non eseguita: ' + (data.error || ('HTTP ' + res.status))); }
+                else { alert((data.giaRimborsato ? 'ℹ️ Rimborso già registrato in precedenza.' : '✅ ' + data.message) + ' Riferimento: ' + ((data.proforma && data.proforma.refund_id) || data.refund_id || '')); }
+            } catch (e) {
+                alert('❌ Errore di comunicazione: ' + (e && e.message || e));
+            }
+            loadRimborsi(leadId);
+            if (typeof loadLeadsData === 'function') { try { loadLeadsData(); } catch (_) {} }
         }
 
         async function rimborsaProforma(proformaId, leadId, btn) {
