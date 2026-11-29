@@ -148,12 +148,12 @@ test('stati webhook failed/canceled -> FAILED/CANCELED maiuscolo come il resto d
 execFileSync('npx', ['--yes', 'esbuild', 'src/modules/stripe-webhook-route.ts', '--format=esm', '--platform=node', '--outfile=' + join(dir, 'route.mjs')], { stdio: 'pipe' })
 const { assicuraColonnaPaymentIntent } = await import(pathToFileURL(join(dir, 'route.mjs')).href)
 
-test('guardia schema: aggiunge le 4 colonne a proforma solo se mancano, poi il webhook reale funziona; seconda chiamata no-op', async () => {
+test('guardia schema: aggiunge le colonne (pagamento + rimborso) a proforma solo se mancano, poi il webhook reale funziona; seconda chiamata no-op', async () => {
   const db = dbSqlite({ conColonne: false }); inserisciProforma(db)
   await assicuraColonnaPaymentIntent(db)
   await assicuraColonnaPaymentIntent(db) // idempotente
   const cols = db.raw.prepare('PRAGMA table_info(proforma)').all().map(c => c.name)
-  for (const n of ['payment_intent_id', 'paid_at', 'stripe_payment_link', 'config_email_sent_at']) assert.equal(cols.filter(c => c === n).length, 1, n)
+  for (const n of ['payment_intent_id', 'paid_at', 'stripe_payment_link', 'config_email_sent_at', 'refunded_at', 'refund_reason', 'refund_id', 'refunded_amount_cents']) assert.equal(cols.filter(c => c === n).length, 1, n)
   const r = await StripeWebhookHandler.processWebhook(evento({ proforma_number: 'PF-202611-ABC123', contract_code: 'CTR-2026-001' }), db)
   assert.equal(r.success, true, r.error)
   assert.equal(db.raw.prepare("SELECT status FROM proforma WHERE numero_proforma='PF-202611-ABC123'").get().status, 'PAID')
@@ -162,6 +162,8 @@ test('guardia schema: aggiunge le 4 colonne a proforma solo se mancano, poi il w
 
 test('guardia schema: colonne gia presenti non vengono toccate (nessun ALTER)', async () => {
   const db = dbSqlite({ conColonne: true })
+  // schema completo: oltre alle 4 colonne di pagamento, quelle di rimborso (aggiunte dal guard con la funzione di rimborso)
+  db.raw.exec('ALTER TABLE proforma ADD COLUMN refunded_at TEXT; ALTER TABLE proforma ADD COLUMN refund_reason TEXT; ALTER TABLE proforma ADD COLUMN refund_id TEXT; ALTER TABLE proforma ADD COLUMN refunded_amount_cents INTEGER;')
   const sqlEseguite = []
   const spia = { prepare: sql => { sqlEseguite.push(sql); return db.prepare(sql) } }
   await assicuraColonnaPaymentIntent(spia)

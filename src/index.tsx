@@ -17,6 +17,7 @@ import { getSettings, updateSetting, getSetting } from './modules/settings-api'
 
 // Import logica webhook Stripe (rotta isolata e testabile)
 import { handleStripeWebhook } from './modules/stripe-webhook-route'
+import { eseguiRimborsoCrm, infoRimborsiLead } from './modules/stripe-refund'
 import { statoCartaStripe, totaleProformaIvaInclusa } from './modules/stripe-carta'
 
 // Import TeleMedCare V12.1 Modular Enterprise System - Deploy 2026-01-05 20:05 (Fix Puppeteer + CRUD completo)
@@ -12288,6 +12289,49 @@ app.post('/api/webhooks/stripe', async (c) => {
       error: error instanceof Error ? error.message : 'Errore webhook Stripe'
     }, 500)
   }
+})
+
+// ========================================
+// RIMBORSO CARTA ("soddisfatto o rimborsato" 30 giorni) - logica in modules/stripe-refund.ts
+// ========================================
+// POST /api/admin/payments/:proformaId/refund
+//   Protetta da ADMIN_SECRET_TOKEN (middleware /api/admin/*, Authorization: Bearer <ADMIN_SECRET_TOKEN>).
+//   Body JSON: { importo?: centesimi (assente = rimborso totale), motivazione: string (obbligatoria) }
+app.post('/api/admin/payments/:proformaId/refund', async (c) => {
+  let body: any = {}
+  try { body = await c.req.json() } catch { body = {} }
+  const esito = await eseguiRimborsoCrm({
+    db: (c.env as any).DB, env: c.env,
+    proformaRef: c.req.param('proformaId'),
+    importo: body?.importo, motivazione: body?.motivazione,
+    operatore: String(body?.operatore || 'admin-api').slice(0, 80),
+  })
+  return c.json(esito.body, esito.status as any)
+})
+
+// POST /api/proforma/:id/refund - stesso handler per il pannello admin (il browser usa il cookie di sessione, non il Bearer):
+// consentita SOLO a sessione ADMIN (o API_KEY); un OPERATOR riceve 403.
+app.post('/api/proforma/:id/refund', async (c) => {
+  const guard = checkAdminOrApiKey(c.req.header('Cookie'), c.req.header('Authorization'), (c.env as any).API_KEY)
+  if (!guard.ok) return c.json({ success: false, error: guard.error }, guard.status as any)
+  let body: any = {}
+  try { body = await c.req.json() } catch { body = {} }
+  const sessione: any = (c as any).get('user')
+  const esito = await eseguiRimborsoCrm({
+    db: (c.env as any).DB, env: c.env,
+    proformaRef: c.req.param('id'),
+    importo: body?.importo, motivazione: body?.motivazione,
+    operatore: String(sessione?.username || (guard.via === 'api-key' ? 'api-key' : 'admin')).slice(0, 80),
+  })
+  return c.json(esito.body, esito.status as any)
+})
+
+// GET /api/leads/:id/rimborsi - stato pagamento/rimborso delle proforma del lead (per la scheda del pannello admin)
+app.get('/api/leads/:id/rimborsi', async (c) => {
+  const guard = checkSessionOrKey(c.req.header('Cookie'), c.req.header('Authorization'), [(c.env as any).API_KEY])
+  if (!guard.ok) return c.json({ success: false, error: guard.error }, guard.status as any)
+  const esito = await infoRimborsiLead((c.env as any).DB, c.req.param('id'))
+  return c.json(esito.body, esito.status as any)
 })
 
 // POINT 10 - API per visualizzazione contratto (correzione azione occhio)

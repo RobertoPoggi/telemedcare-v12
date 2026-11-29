@@ -7394,8 +7394,90 @@ export const leads_dashboard = `<!DOCTYPE html>
             // Carica lo storico interazioni e gli assistiti aggiuntivi
             loadInteractions(leadId);
             loadLeadAssistiti(leadId);
+            loadRimborsi(leadId);
             
             openModal('viewLeadModal');
+        }
+
+        // ── Pagamento e rimborso carta ──────────────────────────────────────────
+        function eurCents(c) {
+            const n = Math.round(Number(c) || 0);
+            return '€ ' + String(Math.floor(n / 100)).replace(/\\B(?=(\\d{3})+(?!\\d))/g, '.') + ',' + String(n % 100).padStart(2, '0');
+        }
+
+        async function loadRimborsi(leadId) {
+            const box = document.getElementById('rimborsiBox');
+            if (!box) return;
+            box.innerHTML = '<p class="text-gray-400 text-xs text-center py-2">Caricamento...</p>';
+            try {
+                const res = await fetch('/api/leads/' + encodeURIComponent(leadId) + '/rimborsi', { credentials: 'include' });
+                const data = await res.json();
+                if (!data.success) { box.innerHTML = '<p class="text-red-500 text-xs">Impossibile caricare lo stato pagamenti</p>'; return; }
+                const list = (data.proforma || []).filter(p => ['PAID', 'REFUNDED', 'PARTIALLY_REFUNDED'].includes(String(p.status || '').toUpperCase()));
+                if (!list.length) { box.innerHTML = '<p class="text-gray-400 text-xs text-center py-2">Nessun pagamento registrato per questo lead</p>'; return; }
+                box.innerHTML = list.map(function (p) {
+                    const st = String(p.status || '').toUpperCase();
+                    const badge = st === 'REFUNDED' ? 'bg-red-100 text-red-700' : st === 'PARTIALLY_REFUNDED' ? 'bg-orange-100 text-orange-700' : 'bg-green-100 text-green-700';
+                    const label = st === 'REFUNDED' ? 'RIMBORSATA' : st === 'PARTIALLY_REFUNDED' ? 'RIMBORSO PARZIALE' : 'PAGATA';
+                    let h = '<div class="border rounded-lg p-3 bg-gray-50 text-xs" data-proforma="' + escapeHtml(String(p.id)) + '">';
+                    h += '<div class="flex justify-between items-center mb-1"><span class="font-semibold">Proforma ' + escapeHtml(p.numero_proforma || '-') + '</span>';
+                    h += '<span class="px-2 py-0.5 rounded-full font-semibold ' + badge + '">' + label + '</span></div>';
+                    h += '<div class="text-gray-600">Metodo: ' + (p.pagata_con_carta ? 'Carta (Stripe)' : 'Bonifico (rimborso manuale, non gestito da qui)') + '</div>';
+                    if (p.refunded_amount_cents) h += '<div class="text-gray-600">Rimborsato: <strong>' + eurCents(p.refunded_amount_cents) + '</strong>' + (p.refunded_at ? ' il ' + escapeHtml(String(p.refunded_at)) : '') + '</div>';
+                    if (p.refund_reason) h += '<div class="text-gray-600">Motivazione: ' + escapeHtml(p.refund_reason) + '</div>';
+                    (p.rimborsi || []).forEach(function (r) {
+                        h += '<div class="text-gray-600">Refund Stripe: <span class="font-mono">' + escapeHtml(r.refund_id) + '</span> - ' + eurCents(r.importo_cents) + ' (' + escapeHtml(r.origine === 'crm' ? 'da CRM' : 'da Dashboard Stripe') + (r.operatore ? ', ' + escapeHtml(r.operatore) : '') + ')</div>';
+                    });
+                    if (p.rimborsabile) {
+                        h += '<div class="mt-2 pt-2 border-t">';
+                        h += '<label class="block text-gray-700 font-medium mb-1">Motivazione del rimborso (obbligatoria)</label>';
+                        h += '<input type="text" maxlength="500" class="rimb-motivo w-full border border-gray-300 rounded px-2 py-1 mb-2" placeholder="Es. cliente non soddisfatto entro 30 giorni">';
+                        h += '<label class="block text-gray-700 font-medium mb-1">Importo in euro (vuoto = rimborso totale)</label>';
+                        h += '<input type="text" inputmode="decimal" class="rimb-importo w-32 border border-gray-300 rounded px-2 py-1 mb-2" placeholder="es. 150,00"> ';
+                        h += '<button type="button" onclick="rimborsaProforma(\\'' + escapeHtml(String(p.id)) + '\\', \\'' + escapeHtml(String(leadId)) + '\\', this)" class="px-3 py-1 bg-red-600 text-white rounded hover:bg-red-700 font-medium">↩️ Rimborsa</button>';
+                        h += '</div>';
+                    }
+                    return h + '</div>';
+                }).join('');
+            } catch (e) {
+                box.innerHTML = '<p class="text-red-500 text-xs">Errore: ' + escapeHtml(String(e && e.message || e)) + '</p>';
+            }
+        }
+
+        async function rimborsaProforma(proformaId, leadId, btn) {
+            const card = btn.closest('[data-proforma]');
+            const motivo = (card.querySelector('.rimb-motivo').value || '').trim();
+            const importoTxt = (card.querySelector('.rimb-importo').value || '').trim();
+            if (!motivo) { alert('Inserisci la motivazione del rimborso.'); return; }
+            let importoCents;
+            if (importoTxt) {
+                const euro = Number(importoTxt.replace(/\\./g, '').replace(',', '.'));
+                if (!isFinite(euro) || euro <= 0) { alert('Importo non valido.'); return; }
+                importoCents = Math.round(euro * 100);
+            }
+            const quanto = importoCents ? eurCents(importoCents) : "tutto l importo pagato";
+            // doppia conferma: l'operazione e' irreversibile
+            if (!confirm('Stai per rimborsare ' + quanto + ' sulla carta del cliente.\\n\\nOperazione IRREVERSIBILE. Procedere?')) return;
+            if (!confirm('CONFERMA FINALE: rimborso di ' + quanto + '.\\nMotivazione: ' + motivo + '\\n\\nConfermi definitivamente?')) return;
+            btn.disabled = true; btn.textContent = 'Rimborso in corso...';
+            try {
+                const body = { motivazione: motivo };
+                if (importoCents) body.importo = importoCents;
+                const res = await fetch('/api/proforma/' + encodeURIComponent(proformaId) + '/refund', {
+                    method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) { alert('❌ Rimborso non eseguito: ' + (data.error || ('HTTP ' + res.status))); }
+                else {
+                    const id = data.refund && data.refund.id ? data.refund.id : (data.proforma && data.proforma.refund_id) || '';
+                    alert((data.giaRimborsato ? 'ℹ️ Rimborso già presente su Stripe. ' : '✅ ' + data.message + '. ') + 'Refund Stripe: ' + id);
+                }
+            } catch (e) {
+                alert('❌ Errore di comunicazione: ' + (e && e.message || e));
+            }
+            // la scheda mostra lo stato aggiornato e il refund id
+            loadRimborsi(leadId);
+            if (typeof loadLeadsData === 'function') { try { loadLeadsData(); } catch (_) {} }
         }
 
         async function toggleIvaAgevolata(leadId, attiva) {
@@ -9633,6 +9715,12 @@ export const leads_dashboard = `<!DOCTYPE html>
                 </div>
                 <!-- ════════════════════════════════════════════════════════════════ -->
 
+                <!-- Pagamento e rimborso carta (garanzia "soddisfatto o rimborsato" 30 giorni) -->
+                <h4 class="text-base font-semibold text-gray-800 mb-3 border-b pb-2 mt-4">💳 Pagamento e rimborso</h4>
+                <div id="rimborsiBox" class="mb-4 space-y-2">
+                    <p class="text-gray-400 text-xs text-center py-2">Caricamento...</p>
+                </div>
+
                 <!-- Storico Interazioni (SOLO LETTURA) -->
                 <h4 class="text-base font-semibold text-gray-800 mb-3 border-b pb-2 mt-4">💬 Storico Interazioni</h4>
                 <div id="interactionsList" class="mb-4 max-h-96 overflow-y-auto">
@@ -11038,6 +11126,7 @@ export const workflow_manager = `<!DOCTYPE html>
                         <option value="PROFORMA_SENT">Proforma Inviata</option>
                         <option value="PAID">Pagato</option>
                         <option value="ACTIVE">Attivo</option>
+                        <option value="RIMBORSATO">Rimborsato</option>
                     </select>
                 </div>
             </div>
@@ -11330,7 +11419,9 @@ export const workflow_manager = `<!DOCTYPE html>
             // Determina stato workflow con tutti gli stati
             const status = lead.status?.toUpperCase();
             
-            if (status === 'CONVERTED') {
+            if (status === 'REFUNDED') {
+                return { class: 'bg-red-100 text-red-700', text: 'RIMBORSATO' };
+            } else if (status === 'CONVERTED') {
                 return { class: 'bg-green-100 text-green-700', text: 'CONVERTITO' };
             } else if (status === 'CONTRACT_SIGNED') {
                 return { class: 'bg-green-100 text-green-700', text: 'CONTRATTO FIRMATO' };

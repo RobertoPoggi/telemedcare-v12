@@ -40,6 +40,26 @@ export interface PaymentIntent {
   clientSecret?: string
 }
 
+/** Oggetto Refund di Stripe (solo i campi usati). */
+export interface StripeRefund {
+  id: string
+  amount: number
+  currency?: string
+  status?: string // pending | requires_action | succeeded | failed | canceled
+  payment_intent?: string
+  charge?: string
+  created?: number
+  reason?: string | null
+}
+
+export interface StripeChargeInfo {
+  id: string
+  amount: number
+  amount_refunded: number
+  currency: string
+  last4: string | null
+}
+
 export interface WebhookVerification {
   ok: boolean
   error?: string
@@ -173,6 +193,64 @@ export class StripeService {
       currency: data.currency,
       status: data.status,
       clientSecret: data.client_secret,
+    }
+  }
+
+  /**
+   * Elenco dei rimborsi gia' presenti su Stripe per un Payment Intent (piu' recenti per primi).
+   * Serve all'idempotenza della rotta di rimborso: la verita' e' Stripe, non D1.
+   */
+  async listRefunds(paymentIntentId: string): Promise<StripeRefund[]> {
+    const q = `payment_intent=${encodeURIComponent(paymentIntentId)}&limit=100`
+    const data = await this.request(`/refunds?${q}`, { method: 'GET', headers: { 'Content-Type': '' } })
+    return Array.isArray(data?.data) ? data.data : []
+  }
+
+  /**
+   * Crea un rimborso reale (POST /v1/refunds). `amount` in centesimi: assente = rimborso dell'intero residuo.
+   * `idempotencyKey` protegge dal doppio invio concorrente della stessa richiesta (header Idempotency-Key).
+   */
+  async createRefund(req: {
+    paymentIntentId: string
+    amount?: number
+    reason?: 'duplicate' | 'fraudulent' | 'requested_by_customer'
+    metadata?: Record<string, string>
+    idempotencyKey?: string
+  }): Promise<StripeRefund> {
+    const body: Record<string, string | number | undefined> = {
+      payment_intent: req.paymentIntentId,
+      amount: req.amount,
+      reason: req.reason,
+    }
+    for (const [k, v] of Object.entries(req.metadata || {})) {
+      if (v === undefined || v === null || v === '') continue
+      body[`metadata[${k}]`] = String(v).slice(0, 500)
+    }
+    const headers: Record<string, string> = {}
+    if (req.idempotencyKey) headers['Idempotency-Key'] = req.idempotencyKey
+    return await this.request('/refunds', { method: 'POST', body: encodeForm(body), headers })
+  }
+
+  /**
+   * Addebito (charge) del Payment Intent con importo, importo gia' rimborsato e ultime 4 cifre della carta.
+   * Usa expand[]=latest_charge; se Stripe restituisce solo l'id lo recupera con GET /v1/charges/:id.
+   */
+  async retrieveCharge(paymentIntentId: string): Promise<StripeChargeInfo> {
+    const pi = await this.request(
+      `/payment_intents/${encodeURIComponent(paymentIntentId)}?expand%5B%5D=latest_charge`,
+      { method: 'GET', headers: { 'Content-Type': '' } }
+    )
+    let ch: any = pi?.latest_charge
+    if (typeof ch === 'string' && ch) {
+      ch = await this.request(`/charges/${encodeURIComponent(ch)}`, { method: 'GET', headers: { 'Content-Type': '' } })
+    }
+    if (!ch || typeof ch !== 'object') throw new Error('Stripe: nessun addebito associato al Payment Intent')
+    return {
+      id: ch.id,
+      amount: Number(ch.amount ?? pi.amount ?? 0),
+      amount_refunded: Number(ch.amount_refunded ?? 0),
+      currency: String(ch.currency || pi.currency || 'eur'),
+      last4: ch?.payment_method_details?.card?.last4 || null,
     }
   }
 

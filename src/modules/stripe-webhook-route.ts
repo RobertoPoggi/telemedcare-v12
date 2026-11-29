@@ -74,6 +74,11 @@ export const COLONNE_PAGAMENTO_PROFORMA: ReadonlyArray<{ nome: string; def: stri
   { nome: 'stripe_payment_link', def: 'TEXT' },
   // marcatore "email di configurazione gia' inviata": una sola volta per proforma (vedi stripe-webhook-handler.ts)
   { nome: 'config_email_sent_at', def: 'TEXT' },
+  // rimborso carta (vedi stripe-refund.ts): stato REFUNDED/PARTIALLY_REFUNDED, data, motivazione, ultimo refund id, totale rimborsato (centesimi)
+  { nome: 'refunded_at', def: 'TEXT' },
+  { nome: 'refund_reason', def: 'TEXT' },
+  { nome: 'refund_id', def: 'TEXT' },
+  { nome: 'refunded_amount_cents', def: 'INTEGER' },
 ]
 
 export async function assicuraColonnaPaymentIntent(db: any): Promise<void> {
@@ -171,6 +176,7 @@ export async function handleStripeWebhook(
   let result: { success: boolean; message: string }
   try {
     if (event.type === 'payment_intent.succeeded') await assicuraColonnaPaymentIntent(db)
+    // charge.refunded: colonne di rimborso + tabella refund_log create al volo se assenti (lo fa il modulo stripe-refund)
     result = await processEvent(event, db, env)
   } catch (errore) {
     console.error('❌ [WEBHOOK] Errore handler Stripe:', String(errore))

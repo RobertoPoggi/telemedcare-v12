@@ -58,6 +58,13 @@ export class StripeWebhookHandler {
         
         case 'payment_intent.canceled':
           return await this.handlePaymentCanceled(event.data.object, db)
+
+        // Rimborso (anche parziale) da Dashboard Stripe o dal CRM: stessa logica D1 della rotta di rimborso,
+        // nessuna email di configurazione, nessun email_logs (vedi stripe-refund.ts)
+        case 'charge.refunded': {
+          const { gestisciChargeRefunded } = await import('./stripe-refund')
+          return await gestisciChargeRefunded(event.data.object, db, env)
+        }
         
         default:
           console.log(`⚠️ [STRIPE-WEBHOOK] Evento non gestito: ${event.type}`)
