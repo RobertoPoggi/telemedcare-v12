@@ -3,6 +3,9 @@ name: D1 - disattiva DDT/dispositivi non collegati ad assistiti ATTIVI (one-shot
 # Workflow one-shot, manuale. Rimuovere dopo l'uso.
 # Collegamento: IMEI. assistiti.imei  <->  ddts.serial_number  /  dispositivi.serial_number
 #  - mode = DRY   : SOLA LETTURA. Stampa solo conteggi aggregati (stato x collegato). Nessuna riga di dati.
+#  - mode = ELENCO: SOLA LETTURA. Elenca (nomi inclusi) gli assistiti ATTIVI senza DDT con lo stesso IMEI e le DDT
+#                   non collegate. L'elenco e' CIFRATO con la chiave pubblica passata in pub_b64 (il log e' pubblico):
+#                   in chiaro non compare nessun dato personale.
 #  - mode = APPLY : porta a INATTIVO le DDT e i dispositivi NON collegati a un assistito ATTIVO
 #                   (non tocca righe gia' INATTIVO/SOSTITUITO/returned). Si ferma se i conteggi
 #                   non coincidono con exp_ddt / exp_dev. Salva prima il vecchio stato in
@@ -16,6 +19,10 @@ on:
         description: 'DRY (solo lettura) | APPLY (scrive)'
         required: true
         default: 'DRY'
+      pub_b64:
+        description: 'ELENCO: chiave pubblica RSA (PEM in base64)'
+        required: false
+        default: ''
       exp_ddt:
         description: 'APPLY: numero atteso di DDT da disattivare'
         required: false
@@ -29,13 +36,14 @@ jobs:
   d1-disattiva:
     name: Disattiva non collegati (IMEI)
     runs-on: ubuntu-latest
-    if: ${{ github.event.inputs.mode == 'DRY' || github.event.inputs.mode == 'APPLY' }}
+    if: ${{ github.event.inputs.mode == 'DRY' || github.event.inputs.mode == 'APPLY' || github.event.inputs.mode == 'ELENCO' }}
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       MODE: ${{ github.event.inputs.mode }}
       EXP_DDT: ${{ github.event.inputs.exp_ddt }}
       EXP_DEV: ${{ github.event.inputs.exp_dev }}
+      PUB_B64: ${{ github.event.inputs.pub_b64 }}
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -46,6 +54,7 @@ jobs:
         run: npm install -g wrangler@4
 
       - name: Esegui
+        if: ${{ github.event.inputs.mode != 'ELENCO' }}
         run: |
           set -euo pipefail
           ACT="SELECT TRIM(imei) FROM assistiti WHERE UPPER(TRIM(COALESCE(status,'')))='ATTIVO' AND TRIM(COALESCE(imei,''))<>''"
@@ -113,3 +122,42 @@ jobs:
           q "SELECT LOWER(TRIM(COALESCE(status,''))) AS st, COUNT(*) AS n FROM dispositivi GROUP BY st ORDER BY st"
           echo "DDT non archiviate: $(num "SELECT COUNT(*) FROM ddts WHERE UPPER(TRIM(COALESCE(status,''))) NOT IN ('INATTIVO','SOSTITUITO')")"
           echo "Dispositivi non inattivi/returned: $(num "SELECT COUNT(*) FROM dispositivi WHERE LOWER(TRIM(COALESCE(status,''))) NOT IN ('inattivo','returned')")"
+
+      - name: Elenco cifrato (solo ELENCO, sola lettura)
+        if: ${{ github.event.inputs.mode == 'ELENCO' }}
+        run: |
+          set -euo pipefail
+          wrangler d1 execute telemedcare-leads --remote --json --command "SELECT id, codice, nome_assistito, cognome_assistito, nome_caregiver, cognome_caregiver, imei, status FROM assistiti WHERE UPPER(TRIM(COALESCE(status,'')))='ATTIVO' ORDER BY id" > /tmp/a.json
+          wrangler d1 execute telemedcare-leads --remote --json --command "SELECT id, numero_ddt, destinatario_nome, serial_number, status, created_at FROM ddts ORDER BY created_at" > /tmp/d.json
+          python3 - <<'EOF'
+          import json
+          def rows(f):
+              d = json.load(open(f))
+              return d[0]['results'] if isinstance(d, list) else d['results']
+          A = rows('/tmp/a.json'); D = rows('/tmp/d.json')
+          n = lambda x: (x or '').strip()
+          ddt_serials = {n(d['serial_number']) for d in D if n(d['serial_number'])}
+          act_imei = {n(a['imei']) for a in A if n(a['imei'])}
+          out = []
+          out.append('ASSISTITI ATTIVI SENZA DDT CON LO STESSO IMEI')
+          miss = [a for a in A if n(a['imei']) not in ddt_serials]
+          for a in miss:
+              cog = n(a['cognome_assistito']).upper()
+              cand = [d for d in D if cog and (cog in n(d['destinatario_nome']).upper() or cog in (n(a['cognome_caregiver']).upper() or '#'))]
+              out.append('- id=%s cod=%s %s %s (caregiver: %s %s) imei=%s' % (a['id'], a['codice'], n(a['nome_assistito']), n(a['cognome_assistito']), n(a['nome_caregiver']), n(a['cognome_caregiver']), n(a['imei'])))
+              for d in cand:
+                  out.append('    DDT con cognome simile: %s dest=%s seriale=%s stato=%s' % (d['numero_ddt'], n(d['destinatario_nome']), n(d['serial_number']) or '(vuoto)', d['status']))
+          out.append('')
+          out.append('DDT CON SERIALE NON COLLEGATO A UN ASSISTITO ATTIVO')
+          for d in D:
+              if n(d['serial_number']) not in act_imei:
+                  out.append('- %s dest=%s seriale=%s stato=%s creata=%s' % (d['numero_ddt'], n(d['destinatario_nome']), n(d['serial_number']) or '(vuoto)', d['status'], d['created_at']))
+          open('/tmp/report.txt', 'w').write('\n'.join(out) + '\n')
+          print('righe report:', len(out))
+          EOF
+          echo "$PUB_B64" | base64 -d > /tmp/pub.pem
+          K=$(openssl rand -hex 32)
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass pass:"$K" -in /tmp/report.txt -out /tmp/report.enc
+          printf %s "$K" | openssl pkeyutl -encrypt -pubin -inkey /tmp/pub.pem -pkeyopt rsa_padding_mode:oaep -out /tmp/key.enc
+          echo "ENC_KEY_BEGIN"; base64 -w0 /tmp/key.enc; echo; echo "ENC_KEY_END"
+          echo "ENC_DATA_BEGIN"; base64 -w0 /tmp/report.enc; echo; echo "ENC_DATA_END"
