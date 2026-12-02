@@ -395,6 +395,127 @@ export interface StoricoAssistito {
 }
 export interface StoricoRisultato { httpStatus: number; result: { esito: 'anteprima' | 'eseguito' | 'errore'; completato?: boolean; errore?: string; assistiti?: StoricoAssistito[]; righe_scritte?: number; finestre_eseguite?: number; avvisi?: string[]; limiti?: { max_finestre: number; max_righe: number } } }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Lettura di /stats con ripiego sull'identita' SiDLY del paziente (sostituzione del braccialetto)
+// ─────────────────────────────────────────────────────────────────────────────
+/** Stati con cui SiDLY dice «questo IMEI non e' (piu') accessibile»: solo in questi casi si ripiega sul user_id. */
+const STATI_IMEI_NON_ACCESSIBILE = [403, 404]
+
+export interface RispostaStats { status: number; json: any; motivo?: string; testo?: string; via: 'imei' | 'user_id' | 'imei_sidly'; tentativi: string[] }
+
+/** user_id SiDLY del paziente, salvato dal sync anagrafico (sidly_sync). Solo lettura. */
+export async function userIdSidly(db: any, assistitoId: number): Promise<string | null> {
+  const r = await safeFirst(db, 'SELECT sidly_user_id FROM sidly_sync WHERE assistito_id = ?', assistitoId)
+  const u = digits(r?.sidly_user_id)
+  return u || null
+}
+
+/**
+ * GET /patient/{imei}/stats. Se SiDLY risponde 403/404 per l'IMEI del CRM (braccialetto sostituito: il portale lega il paziente
+ * al dispositivo attuale e riporta lo storico del vecchio), si riprova con l'identita' del paziente: GET /patient/{user_id}/stats.
+ * Le misure restano attribuite all'IMEI del CRM (a.imei). Mai per un braccialetto PRECEDENTE: ritornerebbe lo storico dell'assistito
+ * una seconda volta sotto un altro IMEI. Solo GET: nessuna scrittura su SiDLY.
+ */
+export async function leggiStats(client: SidlyClient, db: any, a: AssistitoTel, query: string): Promise<RispostaStats> {
+  const g = await client.request('GET', `/patient/${a.imei}/stats?${query}`)
+  const tentativi = [`GET /patient/{imei}/stats -> ${g.status}`]
+  if ((g.status >= 200 && g.status < 300) || a.precedente || !STATI_IMEI_NON_ACCESSIBILE.includes(g.status)) return { ...g, via: 'imei', tentativi }
+  const uid = await userIdSidly(db, a.assistito_id)
+  if (!uid) { tentativi.push('user_id SiDLY non noto (sidly_sync): nessun ripiego'); return { ...g, via: 'imei', tentativi } }
+  // 1) identita' del paziente
+  const g2 = await client.request('GET', `/patient/${uid}/stats?${query}`)
+  tentativi.push(`GET /patient/{user_id}/stats -> ${g2.status}`)
+  if (g2.status >= 200 && g2.status < 300) return { ...g2, via: 'user_id', tentativi }
+  // 2) IMEI che SiDLY stessa associa oggi al paziente (se diverso da quello del CRM)
+  const sc = await client.request('GET', `/patient/${uid}`)
+  tentativi.push(`GET /patient/{user_id} -> ${sc.status}`)
+  if (sc.status >= 200 && sc.status < 300) {
+    const r = sc.json && typeof sc.json === 'object' && sc.json.data && typeof sc.json.data === 'object' && !Array.isArray(sc.json.data) ? sc.json.data : (sc.json || {})
+    const imeiSidly = digits(r.imei ?? r.band?.imei)
+    if (IMEI_RE.test(imeiSidly) && imeiSidly !== a.imei) {
+      const g3 = await client.request('GET', `/patient/${imeiSidly}/stats?${query}`)
+      tentativi.push(`GET /patient/{imei_sidly}/stats -> ${g3.status}`)
+      if (g3.status >= 200 && g3.status < 300) return { ...g3, via: 'imei_sidly', tentativi }
+    } else tentativi.push('SiDLY non indica un IMEI diverso da quello del CRM')
+  }
+  return { ...g, via: 'imei', tentativi }
+}
+
+/** Messaggio d'errore con lo stato di SiDLY e, se c'e' stato un ripiego, l'esito di ogni tentativo (finisce in sidly_stato.ultimo_errore). */
+export function erroreSidly(g: { status: number; motivo?: string; tentativi?: string[] }): string {
+  return `SiDLY ha risposto HTTP ${g.status}${g.motivo ? ': ' + g.motivo : ''}` + (g.tentativi && g.tentativi.length > 1 ? ` [${g.tentativi.join('; ')}]` : '')
+}
+
+/** Il braccialetto e' stato sostituito nel CRM: registra il vecchio IMEI come precedente e prepara lo stato del nuovo (idempotente, non tocca misure ne' SiDLY). */
+export async function registraSostituzioneImei(db: any, o: { assistitoId: number; vecchio: unknown; nuovo: unknown; daTs?: number; origine?: string; nowSec?: number }): Promise<{ registrato: boolean; motivo?: string; backfill_da_ts?: number }> {
+  const vecchio = digits(o.vecchio), nuovo = digits(o.nuovo)
+  if (!IMEI_RE.test(vecchio) || !IMEI_RE.test(nuovo)) return { registrato: false, motivo: 'IMEI non valido o assente' }
+  if (vecchio === nuovo) return { registrato: false, motivo: 'IMEI invariato' }
+  const nowSec = o.nowSec ?? Math.floor(Date.now() / 1000)
+  const daTs = o.daTs ?? Math.floor(nowSec / 86400) * 86400
+  await assicuraTabelle(db)
+  const adesso = new Date(nowSec * 1000).toISOString()
+  await db.batch([
+    db.prepare('INSERT OR IGNORE INTO sidly_imei (imei, assistito_id, origine, creato_il) VALUES (?,?,?,?)').bind(vecchio, o.assistitoId, o.origine || 'sostituzione dispositivo (DDT)', adesso),
+    db.prepare(`INSERT INTO sidly_stato (imei, assistito_id, backfill_da_ts, updated_at) VALUES (?,?,?,?)
+      ON CONFLICT(imei) DO UPDATE SET assistito_id = excluded.assistito_id, backfill_da_ts = COALESCE(sidly_stato.backfill_da_ts, excluded.backfill_da_ts), updated_at = excluded.updated_at`).bind(nuovo, o.assistitoId, daTs, adesso),
+  ])
+  return { registrato: true, backfill_da_ts: daTs }
+}
+
+export interface SondaSidly { chiamata: string; path: string; status: number | null; esito: string; corpo_errore?: string; dettaglio?: any }
+
+/**
+ * Diagnosi in SOLA LETTURA di un assistito: stato, URL esatto e corpo delle risposte di SiDLY per l'IMEI del CRM e per il user_id.
+ * Dice se il portale lega il paziente a un IMEI diverso da quello del CRM e se /stats risponde con l'IMEI e/o con il user_id.
+ * Dei 2xx si riportano solo conteggi e campi di identita' (mai l'intero corpo); dei 4xx/5xx il corpo (max 600 caratteri).
+ */
+export async function diagnosiAssistito(o: { db: any; env: any; assistitoId: number; da?: string; fetchImpl?: Fetch; nowSec?: number }): Promise<{ httpStatus: number; result: any }> {
+  const cfg = sidlyConfigError(o.env)
+  if (cfg) return { httpStatus: 503, result: { esito: 'errore', errore: cfg } }
+  const nowSec = o.nowSec ?? Math.floor(Date.now() / 1000)
+  const lista = await assistitiAttivi(o.db, o.assistitoId)
+  const a = lista[0]
+  if (!a) return { httpStatus: 404, result: { esito: 'errore', errore: 'Assistito non trovato, non ATTIVO o senza IMEI' } }
+  const uid = await userIdSidly(o.db, a.assistito_id)
+  const st = await safeFirst(o.db, 'SELECT backfill_da_ts, backfill_fino_ts, ultimo_errore, completo_ts FROM sidly_stato WHERE imei = ?', a.imei)
+  const dalla = o.da ? dataToSec(o.da) : null
+  if (o.da && dalla === null) return { httpStatus: 400, result: { esito: 'errore', errore: 'Parametro da non valido (AAAA-MM-GG)' } }
+  const da = dalla ?? Math.max(nowSec - FINESTRA_S, st?.backfill_da_ts != null ? Number(st.backfill_da_ts) : 0)
+  const a2 = Math.min(da + FINESTRA_S, nowSec) - 1
+  const q = `fromDate=${encodeURIComponent(fmtSidlyData(da))}&toDate=${encodeURIComponent(fmtSidlyData(a2))}`
+  const client = new SidlyClient(o.env, o.fetchImpl)
+  const sonde: SondaSidly[] = []
+  const radice = (j: any) => (j && typeof j === 'object' && j.data && typeof j.data === 'object' && !Array.isArray(j.data)) ? j.data : (j || {})
+  const sonda = async (chiamata: string, path: string, riassumi: (j: any) => any): Promise<SondaSidly> => {
+    const s: SondaSidly = { chiamata, path, status: null, esito: '' }
+    try {
+      const g = await client.request('GET', path)
+      s.status = g.status
+      if (g.status >= 200 && g.status < 300) { s.esito = 'ok'; s.dettaglio = riassumi(g.json) }
+      else { s.esito = 'rifiutata'; s.corpo_errore = String(g.testo || g.motivo || '').replace(/[\u0000-\u001f]+/g, ' ').slice(0, 600) }
+    } catch (e: any) { s.esito = 'eccezione: ' + String(e?.message || e).slice(0, 160) }
+    sonde.push(s)
+    return s
+  }
+  const idenita = (j: any) => { const r = radice(j); return { imei_sidly: digits(r.imei ?? r.band?.imei) || null, user_id_sidly: digits(r.user_id ?? r.userId ?? r.id) || null, campi: Object.keys(r).slice(0, 25) } }
+  const stats = (j: any) => { const p = parseStats(j, a.imei); return { punti: p.punti, righe: p.righe.length, da: p.da ? fmtSidlyData(p.da) : null, a: p.a ? fmtSidlyData(p.a) : null } }
+  const s1 = await sonda('GET /patient/{imei_crm}', `/patient/${a.imei}`, idenita)
+  const s2 = uid ? await sonda('GET /patient/{user_id}', `/patient/${uid}`, idenita) : null
+  const s3 = await sonda('GET /patient/{imei_crm}/stats', `/patient/${a.imei}/stats?${q}`, stats)
+  const s4 = uid ? await sonda('GET /patient/{user_id}/stats', `/patient/${uid}/stats?${q}`, stats) : null
+  await sonda('GET /patientIntegrate/{imei_crm}', `/patientIntegrate/${a.imei}`, (j: any) => { const r = radice(j); return { registerDate: r.registerDate ?? null, imei_sidly: digits(r.imei) || null } })
+  const imeiSidly = s2?.dettaglio?.imei_sidly || s1.dettaglio?.imei_sidly || null
+  const conclusioni: string[] = []
+  if (imeiSidly && imeiSidly !== a.imei) conclusioni.push(`Il portale lega il paziente all'IMEI ${imeiSidly}, diverso da quello del CRM (${a.imei}).`)
+  if (s3.status !== null && s3.status >= 200 && s3.status < 300) conclusioni.push('/stats risponde con l\'IMEI del CRM: il ripiego sul user_id non serve.')
+  else if (s4 && s4.status !== null && s4.status >= 200 && s4.status < 300) conclusioni.push('/stats NON risponde con l\'IMEI del CRM ma risponde con il user_id: il ripiego sul user_id risolve.')
+  else conclusioni.push('/stats non risponde ne\' con l\'IMEI del CRM ne\' con il user_id (vedi corpo_errore): serve un altro percorso.')
+  return { httpStatus: 200, result: { esito: 'ok', assistito_id: a.assistito_id, imei_crm: a.imei, sidly_user_id: uid, finestra_prova: `${fmtSidlyData(da)} - ${fmtSidlyData(a2)} (UTC)`,
+    stato_db: st ? { backfill_da: st.backfill_da_ts != null ? fmtSidlyData(Number(st.backfill_da_ts)) : null, backfill_fino: st.backfill_fino_ts != null ? fmtSidlyData(Number(st.backfill_fino_ts)) : null, completo: st.completo_ts != null, ultimo_errore: st.ultimo_errore || null } : null,
+    sonde, conclusioni } }
+}
+
 /** Data di registrazione del braccialetto su SiDLY (registerDate di /patientIntegrate/{imei}): mezzanotte UTC meno un giorno di margine. */
 export async function dataRegistrazione(client: SidlyClient, imei: string, nowSec: number): Promise<{ ts: number | null; errore?: string }> {
   const g = await client.request('GET', `/patientIntegrate/${imei}`)
@@ -449,8 +570,8 @@ export async function eseguiStorico(o: StoricoOpzioni): Promise<StoricoRisultato
           daA = d.ts
         }
         const campDa = Math.max(daA, nowSec - FINESTRA_S)
-        const g = await client.request('GET', `/patient/${a.imei}/stats?fromDate=${encodeURIComponent(fmtSidlyData(campDa))}&toDate=${encodeURIComponent(fmtSidlyData(nowSec - 1))}`)
-        if (g.status < 200 || g.status >= 300) { r.errore = `SiDLY ha risposto HTTP ${g.status}${g.motivo ? ': ' + g.motivo : ''}`; res.push(r); continue }
+        const g = await leggiStats(client, o.db, a, `fromDate=${encodeURIComponent(fmtSidlyData(campDa))}&toDate=${encodeURIComponent(fmtSidlyData(nowSec - 1))}`)
+        if (g.status < 200 || g.status >= 300) { r.errore = erroreSidly(g); res.push(r); continue }
         const p = parseStats(g.json, a.imei)
         const ev = await client.request('GET', `/patientIntegrateAlarm/${a.imei}`)
         const giorni = Math.max(1, (nowSec - daA) / 86400)
@@ -499,10 +620,10 @@ export async function eseguiStorico(o: StoricoOpzioni): Promise<StoricoRisultato
       if (finestreTot >= maxFinestre || righeTot >= maxRighe) break
       const fine = Math.min(cursore + FINESTRA_S, nowSec)
       let g
-      try { g = await client.request('GET', `/patient/${a.imei}/stats?fromDate=${encodeURIComponent(fmtSidlyData(cursore))}&toDate=${encodeURIComponent(fmtSidlyData(fine - 1))}`) }
+      try { g = await leggiStats(client, o.db, a, `fromDate=${encodeURIComponent(fmtSidlyData(cursore))}&toDate=${encodeURIComponent(fmtSidlyData(fine - 1))}`) }
       catch (e: any) { errore = String(e?.message || e).slice(0, 160); break }
       finestreTot++
-      if (g.status < 200 || g.status >= 300) { errore = `SiDLY ha risposto HTTP ${g.status}${g.motivo ? ': ' + g.motivo : ''}`; break }
+      if (g.status < 200 || g.status >= 300) { errore = erroreSidly(g); break }
       const p = parseStats(g.json, a.imei)
       try {
         const st2: any[] = [...istruzioniMisure(o.db, p.righe)]
@@ -621,10 +742,10 @@ export async function eseguiUltime(o: UltimeOpzioni): Promise<StoricoRisultato> 
   while (fine - pavimento >= MIN_FINESTRA_S && raccolte < N && r.finestre < maxFinestre) {
     const inizio = Math.max(pavimento, fine - FINESTRA_S)
     let g
-    try { g = await client.request('GET', `/patient/${a.imei}/stats?fromDate=${encodeURIComponent(fmtSidlyData(inizio))}&toDate=${encodeURIComponent(fmtSidlyData(fine - 1))}`) }
+    try { g = await leggiStats(client, o.db, a, `fromDate=${encodeURIComponent(fmtSidlyData(inizio))}&toDate=${encodeURIComponent(fmtSidlyData(fine - 1))}`) }
     catch (e: any) { errore = String(e?.message || e).slice(0, 160); break }
     r.finestre++
-    if (g.status < 200 || g.status >= 300) { errore = `SiDLY ha risposto HTTP ${g.status}${g.motivo ? ': ' + g.motivo : ''}`; break }
+    if (g.status < 200 || g.status >= 300) { errore = erroreSidly(g); break }
     const p = parseStats(g.json, a.imei)
     // Anteprima: una settimana senza misure non e' un risultato, si prosegue all'indietro fino all'ultima misura.
     if (o.dryRun && !p.vitali) { ultimaVuota = { p, inizio, fine }; fine = inizio; continue }
@@ -766,10 +887,10 @@ export async function eseguiAggiorna(o: AggiornaOpzioni): Promise<StoricoRisulta
   while (fine > pavimento && r.finestre < maxFinestre) {
     const inizio = Math.max(pavimento, fine - FINESTRA_S)
     let g
-    try { g = await client.request('GET', `/patient/${a.imei}/stats?fromDate=${encodeURIComponent(fmtSidlyData(inizio))}&toDate=${encodeURIComponent(fmtSidlyData(fine - 1))}`) }
+    try { g = await leggiStats(client, o.db, a, `fromDate=${encodeURIComponent(fmtSidlyData(inizio))}&toDate=${encodeURIComponent(fmtSidlyData(fine - 1))}`) }
     catch (e: any) { errore = String(e?.message || e).slice(0, 160); break }
     r.finestre++
-    if (g.status < 200 || g.status >= 300) { errore = `SiDLY ha risposto HTTP ${g.status}${g.motivo ? ': ' + g.motivo : ''}`; break }
+    if (g.status < 200 || g.status >= 300) { errore = erroreSidly(g); break }
     const p = parseStats(g.json, a.imei)
     if (!p0) { p0 = p; primaInizio = inizio; primaFine = fine }
     const inDb = await righeNelDb(o.db, a.imei, inizio, fine)
@@ -888,10 +1009,10 @@ export async function eseguiAffidabilita(o: AffidOpzioni): Promise<StoricoRisult
     const top = Number(m.m) + 1
     const inizio = Math.max(dal, top - FINESTRA_S)
     let g
-    try { g = await client.request('GET', `/patient/${a.imei}/stats?fromDate=${encodeURIComponent(fmtSidlyData(inizio))}&toDate=${encodeURIComponent(fmtSidlyData(top - 1))}`) }
+    try { g = await leggiStats(client, o.db, a, `fromDate=${encodeURIComponent(fmtSidlyData(inizio))}&toDate=${encodeURIComponent(fmtSidlyData(top - 1))}`) }
     catch (e: any) { errore = String(e?.message || e).slice(0, 160); break }
     r.finestre++
-    if (g.status < 200 || g.status >= 300) { errore = `SiDLY ha risposto HTTP ${g.status}${g.motivo ? ': ' + g.motivo : ''}`; break }
+    if (g.status < 200 || g.status >= 300) { errore = erroreSidly(g); break }
     const p = parseStats(g.json, a.imei)
     const presenti = new Set<number>((await safeAll(o.db, `SELECT ts FROM sidly_misure WHERE imei = ? AND ts >= ? AND ts < ?${condNull}`, a.imei, inizio, top)).map((x: any) => Number(x.ts)))
     const ups = p.righe.filter(x => presenti.has(x.ts) && typeof x.affid === 'number' && Number.isInteger(x.ts))

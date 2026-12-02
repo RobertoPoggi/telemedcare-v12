@@ -22120,6 +22120,33 @@ app.post('/api/sidly/storico', async (c) => {
   return c.json(r.result, r.httpStatus as any)
 })
 
+// GET /api/admin/sidly/diagnosi?assistito_id=N[&da=AAAA-MM-GG] - SOLA LETTURA: stato, URL e corpo delle risposte di SiDLY per l'IMEI del CRM e per il user_id.
+// Protetta dal middleware /api/admin/* (Bearer ADMIN_SECRET_TOKEN oppure X-Cron-Secret). Nessuna scrittura, su SiDLY come sul DB.
+app.get('/api/admin/sidly/diagnosi', async (c) => {
+  if (!c.env?.DB) return c.json({ esito: 'errore', errore: 'Database non configurato' }, 500)
+  const id = Number(c.req.query('assistito_id'))
+  if (!Number.isInteger(id) || id <= 0) return c.json({ esito: 'errore', errore: 'assistito_id non valido' }, 400)
+  const { diagnosiAssistito } = await import('./modules/sidly-telemetria')
+  const r = await diagnosiAssistito({ db: c.env.DB, env: c.env as any, assistitoId: id, da: c.req.query('da') || undefined })
+  console.log('[SIDLY-DIAGNOSI]', JSON.stringify({ assistito_id: id, esito: r.result.esito, sonde: (r.result.sonde || []).map((x: any) => `${x.chiamata} -> ${x.status}`), conclusioni: r.result.conclusioni }))
+  return c.json(r.result, r.httpStatus as any)
+})
+
+// POST /api/admin/sidly/importa { assistito_id, da, conferma_scrittura } - stesso import di /api/sidly/storico (un assistito), per l'automazione con X-Cron-Secret.
+// Senza conferma_scrittura:true e' un'anteprima. Scrive solo nel DB del CRM (sidly_misure/sidly_stato), mai su SiDLY.
+app.post('/api/admin/sidly/importa', async (c) => {
+  if (!c.env?.DB) return c.json({ esito: 'errore', errore: 'Database non configurato' }, 500)
+  let body: any = null
+  try { body = await c.req.json() } catch { body = null }
+  const id = Number(body?.assistito_id)
+  if (!Number.isInteger(id) || id <= 0) return c.json({ esito: 'errore', errore: 'assistito_id non valido' }, 400)
+  const scrive = body?.conferma_scrittura === true && body?.dry_run !== true
+  const { eseguiStorico } = await import('./modules/sidly-telemetria')
+  const r = await eseguiStorico({ db: c.env.DB, env: c.env as any, da: String(body?.da || ''), dryRun: !scrive, assistitoId: id, maxFinestre: body?.max_finestre !== undefined ? Number(body.max_finestre) : undefined })
+  console.log('[SIDLY-IMPORTA]', JSON.stringify({ assistito_id: id, esito: r.result.esito, scrive, righe: (r.result as any).righe_scritte, completato: (r.result as any).completato, errore: (r.result as any).assistiti?.[0]?.errore }))
+  return c.json(r.result, r.httpStatus as any)
+})
+
 // GET /api/sidly/telemetria/stato - stato per assistito (copertura dello storico letto da SiDLY). Sola lettura.
 app.get('/api/sidly/telemetria/stato', async (c) => {
   const guard = checkSessionOrKey(c.req.header('Cookie'), c.req.header('Authorization'), [c.env?.API_KEY, c.env?.ADMIN_SECRET_TOKEN])
@@ -37169,7 +37196,7 @@ app.post('/api/leads/:id/genera-ddt', requireAuth, async (c) => {
     }
 
     const existingAssistito = await c.env.DB.prepare(
-      `SELECT id, codice FROM assistiti WHERE lead_id=? LIMIT 1`
+      `SELECT id, codice, imei FROM assistiti WHERE lead_id=? LIMIT 1`
     ).bind(leadId).first() as any
 
     if (!existingAssistito) {
@@ -37216,6 +37243,19 @@ app.post('/api/leads/:id/genera-ddt', requireAuth, async (c) => {
         leadId
       ).run()
       console.log(`✅ [GENERA-DDT] Assistito aggiornato (id=${existingAssistito.id}): ${nomeCompleto} → ATTIVO (config: ${!!config})`)
+      // SOSTITUZIONE DISPOSITIVO: l'IMEI dell'assistito e' cambiato. Il vecchio IMEI diventa «braccialetto precedente» (sidly_imei) e per il nuovo si prepara
+      // sidly_stato con backfill_da_ts = data della DDT di sostituzione, cosi' l'import delle misure parte da li' senza interventi a mano.
+      // Non bloccante: un errore qui non deve far fallire la generazione della DDT. Nessuna scrittura su SiDLY.
+      try {
+        const vecchioImei = String(existingAssistito.imei || '').replace(/\D/g, '')
+        const nuovoImei = String(imei || '').replace(/\D/g, '')
+        if (vecchioImei && nuovoImei && vecchioImei !== nuovoImei) {
+          const { registraSostituzioneImei } = await import('./modules/sidly-telemetria')
+          const dTs = Date.parse(`${dataDoc}T00:00:00Z`)
+          const rs = await registraSostituzioneImei(c.env.DB, { assistitoId: Number(existingAssistito.id), vecchio: vecchioImei, nuovo: nuovoImei, daTs: Number.isFinite(dTs) ? Math.floor(dTs / 86400000) * 86400 : undefined, origine: `sostituzione dispositivo (DDT ${dataDoc})` })
+          console.log(`[GENERA-DDT] sostituzione IMEI assistito ${existingAssistito.id}:`, JSON.stringify(rs))
+        }
+      } catch (e: any) { console.warn('[GENERA-DDT] registrazione sostituzione IMEI non riuscita (non bloccante):', String(e?.message || e).slice(0, 160)) }
     }
 
     // --- 8. Invia email riepilogo DDT a info@ecura.it (con link PDF) ---
