@@ -1645,7 +1645,8 @@ export const dashboard = `<!DOCTYPE html>
                 <h3 class="text-lg font-bold text-gray-800 flex items-center">
                     <i class="fas fa-truck text-teal-500 mr-2"></i>
                     DDT – Documenti di Trasporto
-                    <span id="ddtCount" class="ml-3 text-sm bg-teal-100 text-teal-700 px-3 py-1 rounded-full font-bold">0</span>
+                    <span id="ddtCount" class="ml-3 text-sm bg-teal-100 text-teal-700 px-3 py-1 rounded-full font-bold" title="DDT attive (esclusi INATTIVO/SOSTITUITO)">0</span>
+                    <span id="ddtArchivedCount" class="ml-2 text-xs text-gray-500 font-normal hidden" title="DDT INATTIVO / SOSTITUITO: nascoste di default"></span>
                 </h3>
                 <div class="flex gap-2 flex-wrap">
                     <input type="text" id="searchDDT" class="border border-gray-300 rounded-lg px-3 py-2 text-sm w-48" placeholder="🔍 Cerca DDT..." oninput="filterDDTTable()">
@@ -1654,7 +1655,13 @@ export const dashboard = `<!DOCTYPE html>
                         <option value="consegnato">Consegnato</option>
                         <option value="spedito">Spedito</option>
                         <option value="preparazione">In preparazione</option>
+                        <option value="inattivo">Inattivo (archiviata)</option>
+                        <option value="sostituito">Sostituito (archiviata)</option>
                     </select>
+                    <label class="flex items-center gap-2 px-3 py-2 text-sm text-gray-600 bg-gray-50 border border-gray-200 rounded-lg cursor-pointer select-none">
+                        <input type="checkbox" id="showArchivedDDT" onchange="filterDDTTable()">
+                        Mostra anche archiviate
+                    </label>
                     <button onclick="openDDTCreate()" class="flex items-center px-4 py-2 bg-teal-500 text-white rounded-lg hover:bg-teal-600 transition-colors text-sm">
                         <i class="fas fa-plus mr-2"></i>Nuovo DDT
                     </button>
@@ -1697,7 +1704,8 @@ export const dashboard = `<!DOCTYPE html>
                 <h3 class="text-lg font-bold text-gray-800 flex items-center">
                     <i class="fas fa-mobile-alt text-cyan-500 mr-2"></i>
                     Magazzino Dispositivi SiDLY
-                    <span id="devCount" class="ml-3 text-sm bg-cyan-100 text-cyan-700 px-3 py-1 rounded-full font-bold">0</span>
+                    <span id="devCount" class="ml-3 text-sm bg-cyan-100 text-cyan-700 px-3 py-1 rounded-full font-bold" title="Dispositivi non restituiti">0</span>
+                    <span id="devReturnedCount" class="ml-2 text-xs text-gray-500 font-normal hidden" title="Dispositivi con stato returned: nascosti di default"></span>
                 </h3>
                 <div class="flex gap-2 flex-wrap">
                     <input type="text" id="searchDev" class="border border-gray-300 rounded-lg px-3 py-2 text-sm w-48" placeholder="🔍 Cerca IMEI / nome..." oninput="filterDevTable()">
@@ -1708,6 +1716,10 @@ export const dashboard = `<!DOCTYPE html>
                         <option value="active">Attivo</option>
                         <option value="returned">Reso</option>
                     </select>
+                    <label class="flex items-center gap-2 px-3 py-2 text-sm text-gray-600 bg-gray-50 border border-gray-200 rounded-lg cursor-pointer select-none">
+                        <input type="checkbox" id="showReturnedDev" onchange="filterDevTable()">
+                        Mostra anche restituiti
+                    </label>
                     <select id="filterDevModello" class="border border-gray-300 rounded-lg px-3 py-2 text-sm" onchange="filterDevTable()">
                         <option value="">Tutti i modelli</option>
                         <option value="SiDLY CARE PRO">SiDLY CARE PRO</option>
@@ -1809,7 +1821,7 @@ export const dashboard = `<!DOCTYPE html>
                 const res = await fetch('/api/ddts');
                 const data = await res.json();
                 allDDTs = data.ddts || [];
-                document.getElementById('ddtCount').textContent = allDDTs.length;
+                updateDDTCounters();
                 filterDDTTable();
             } catch(e) {
                 console.error('DDT load error:', e);
@@ -1839,13 +1851,32 @@ export const dashboard = `<!DOCTYPE html>
             }
         }
 
+        // DDT archiviate (nascoste di default, mai cancellate): confronto case-insensitive
+        function isDDTArchived(d) {
+            const s = String(d.status || '').trim().toUpperCase();
+            return s === 'INATTIVO' || s === 'SOSTITUITO';
+        }
+
+        function updateDDTCounters() {
+            const archived = allDDTs.filter(isDDTArchived).length;
+            document.getElementById('ddtCount').textContent = allDDTs.length - archived;
+            const el = document.getElementById('ddtArchivedCount');
+            if (el) {
+                el.textContent = archived > 0 ? '(+' + archived + ' archiviate)' : '';
+                el.classList.toggle('hidden', archived === 0);
+            }
+        }
+
         function filterDDTTable() {
             const q = (document.getElementById('searchDDT')?.value || '').toLowerCase();
-            const st = (document.getElementById('filterDDTStatus')?.value || '').toLowerCase();
+            const st = (document.getElementById('filterDDTStatus')?.value || '').trim().toLowerCase();
+            const showArchived = !!document.getElementById('showArchivedDDT')?.checked;
             let filtered = allDDTs.filter(d => {
                 const matchQ = !q || (d.numero_ddt||'').toLowerCase().includes(q) || (d.destinatario_nome||'').toLowerCase().includes(q) || (d.serial_number||'').toLowerCase().includes(q);
-                const matchSt = !st || (d.status||'').toLowerCase() === st;
-                return matchQ && matchSt;
+                const matchSt = !st || String(d.status||'').trim().toLowerCase() === st;
+                // Archiviate visibili solo con il toggle o se lo stato archiviato e' scelto esplicitamente
+                const matchArch = !isDDTArchived(d) || showArchived || st === 'inattivo' || st === 'sostituito';
+                return matchQ && matchSt && matchArch;
             });
             renderDDTTable(filtered);
         }
@@ -1861,10 +1892,14 @@ export const dashboard = `<!DOCTYPE html>
                 consegnato: ['bg-green-100 text-green-700','fa-check-circle','Consegnato'],
                 spedito:    ['bg-yellow-100 text-yellow-700','fa-shipping-fast','Spedito'],
                 preparazione:['bg-blue-100 text-blue-700','fa-box-open','Preparazione'],
-                annullato:  ['bg-red-100 text-red-700','fa-times-circle','Annullato']
+                annullato:  ['bg-red-100 text-red-700','fa-times-circle','Annullato'],
+                inattivo:   ['bg-gray-200 text-gray-600','fa-archive','Inattivo'],
+                sostituito: ['bg-gray-200 text-gray-600','fa-exchange-alt','Sostituito']
             };
-            tb.innerHTML = list.map((d, idx) => {
-                const s = statusMap[(d.status||'').toLowerCase()] || ['bg-gray-100 text-gray-600','fa-question','—'];
+            tb.innerHTML = list.map((d) => {
+                // idx = posizione in allDDTs (le azioni riga indicizzano allDDTs, non la lista filtrata)
+                const idx = allDDTs.indexOf(d);
+                const s = statusMap[String(d.status||'').trim().toLowerCase()] || ['bg-gray-100 text-gray-600','fa-question','—'];
                 const dtStr = d.created_at ? new Date(d.created_at).toLocaleDateString('it-IT') : '—';
                 // Usa sempre /api/ddts/:id/pdf-print — il pdf_url nel DB può essere obsoleto
                 // (le DDT vecchie avevano pdf_url=/ddt/DDT_xxx.pdf che non esiste)
@@ -2087,8 +2122,20 @@ export const dashboard = `<!DOCTYPE html>
             try {
                 const res = await fetch('/api/devices/inventory');
                 const data = await res.json();
-                allDevices = (data.data?.devices || data.devices || []);
-                document.getElementById('devCount').textContent = allDevices.length;
+                // La query inventario usa LEFT JOIN su ddts/assistiti: un dispositivo puo' comparire
+                // piu' volte. Deduplica per device_id (fallback IMEI) conservando i dati piu' completi.
+                const raw = (data.data?.devices || data.devices || []);
+                const byKey = new Map();
+                raw.forEach(d => {
+                    const key = d.device_id != null ? 'id:' + d.device_id : 'imei:' + (d.imei || d.serial_number || '');
+                    const prev = byKey.get(key);
+                    if (!prev) { byKey.set(key, Object.assign({}, d)); return; }
+                    ['assegnato_a','assegnato_assistito','assegnato_richiedente','ddt_date','ddt_numero'].forEach(k => {
+                        if (!prev[k] && d[k]) prev[k] = d[k];
+                    });
+                });
+                allDevices = Array.from(byKey.values());
+                updateDevCounters();
                 filterDevTable();
             } catch(e) {
                 console.error('Devices load error:', e);
@@ -2097,15 +2144,32 @@ export const dashboard = `<!DOCTYPE html>
             }
         }
 
+        // Dispositivi restituiti (returned): fuori dal conteggio e dalla lista di default, mai cancellati
+        function isDevReturned(d) {
+            return String(d.status || '').trim().toLowerCase() === 'returned';
+        }
+
+        function updateDevCounters() {
+            const returned = allDevices.filter(isDevReturned).length;
+            document.getElementById('devCount').textContent = allDevices.length - returned;
+            const el = document.getElementById('devReturnedCount');
+            if (el) {
+                el.textContent = returned > 0 ? '(+' + returned + ' restituiti)' : '';
+                el.classList.toggle('hidden', returned === 0);
+            }
+        }
+
         function filterDevTable() {
             const q = (document.getElementById('searchDev')?.value || '').toLowerCase();
-            const st = (document.getElementById('filterDevStatus')?.value || '').toLowerCase();
+            const st = (document.getElementById('filterDevStatus')?.value || '').trim().toLowerCase();
             const md = (document.getElementById('filterDevModello')?.value || '').toLowerCase();
+            const showReturned = !!document.getElementById('showReturnedDev')?.checked;
             let filtered = allDevices.filter(d => {
                 const matchQ = !q || (d.imei||'').toLowerCase().includes(q) || (d.assegnato_a||'').toLowerCase().includes(q) || (d.model||d.modello||'').toLowerCase().includes(q);
-                const matchSt = !st || (d.status||'').toLowerCase() === st;
+                const matchSt = !st || String(d.status||'').trim().toLowerCase() === st;
                 const matchMd = !md || (d.model||d.modello||'').toLowerCase().includes(md);
-                return matchQ && matchSt && matchMd;
+                const matchRet = !isDevReturned(d) || showReturned || st === 'returned';
+                return matchQ && matchSt && matchMd && matchRet;
             });
             renderDevTable(filtered);
         }
@@ -2129,7 +2193,7 @@ export const dashboard = `<!DOCTYPE html>
                 const modello = d.model || d.modello || '—';
                 const imei = d.imei || d.serial_number || '—';
                 const assigned = d.assegnato_a || d.assegnato_assistito || '';
-                const effectiveStatus = assigned ? 'assigned' : 'unassigned';
+                const effectiveStatus = isDevReturned(d) ? 'returned' : (assigned ? 'assigned' : 'unassigned');
                 const s = statusMap[effectiveStatus];
                 const ddtDate = d.ddt_date || d.assigned_at;
                 const dtStr = ddtDate ? new Date(ddtDate).toLocaleDateString('it-IT') : '—';
