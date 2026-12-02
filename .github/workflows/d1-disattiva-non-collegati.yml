@@ -1,0 +1,115 @@
+name: D1 - disattiva DDT/dispositivi non collegati ad assistiti ATTIVI (one-shot)
+
+# Workflow one-shot, manuale. Rimuovere dopo l'uso.
+# Collegamento: IMEI. assistiti.imei  <->  ddts.serial_number  /  dispositivi.serial_number
+#  - mode = DRY   : SOLA LETTURA. Stampa solo conteggi aggregati (stato x collegato). Nessuna riga di dati.
+#  - mode = APPLY : porta a INATTIVO le DDT e i dispositivi NON collegati a un assistito ATTIVO
+#                   (non tocca righe gia' INATTIVO/SOSTITUITO/returned). Si ferma se i conteggi
+#                   non coincidono con exp_ddt / exp_dev. Salva prima il vecchio stato in
+#                   status_backup_20261202 (ripristino possibile). Non cancella nulla.
+# Il log del repository e' pubblico: vengono stampati solo conteggi, mai nomi o IMEI.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'DRY (solo lettura) | APPLY (scrive)'
+        required: true
+        default: 'DRY'
+      exp_ddt:
+        description: 'APPLY: numero atteso di DDT da disattivare'
+        required: false
+        default: ''
+      exp_dev:
+        description: 'APPLY: numero atteso di dispositivi da disattivare'
+        required: false
+        default: ''
+
+jobs:
+  d1-disattiva:
+    name: Disattiva non collegati (IMEI)
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.mode == 'DRY' || github.event.inputs.mode == 'APPLY' }}
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      MODE: ${{ github.event.inputs.mode }}
+      EXP_DDT: ${{ github.event.inputs.exp_ddt }}
+      EXP_DEV: ${{ github.event.inputs.exp_dev }}
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install wrangler
+        run: npm install -g wrangler@4
+
+      - name: Esegui
+        run: |
+          set -euo pipefail
+          ACT="SELECT TRIM(imei) FROM assistiti WHERE UPPER(TRIM(COALESCE(status,'')))='ATTIVO' AND TRIM(COALESCE(imei,''))<>''"
+
+          q() {
+            wrangler d1 execute telemedcare-leads --remote --json --command "$1" > /tmp/o.json
+            python3 - <<'EOF'
+          import json
+          d = json.load(open('/tmp/o.json'))
+          rows = d[0]['results'] if isinstance(d, list) else d['results']
+          for r in rows:
+              print('  ', json.dumps(r, ensure_ascii=False))
+          EOF
+          }
+          num() {
+            wrangler d1 execute telemedcare-leads --remote --json --command "$1" > /tmp/n.json
+            python3 -c "
+          import json
+          d=json.load(open('/tmp/n.json'))
+          r=(d[0]['results'] if isinstance(d,list) else d['results'])[0]
+          print(list(r.values())[0])
+          "
+          }
+
+          echo "== assistiti =="
+          q "SELECT UPPER(TRIM(COALESCE(status,''))) AS st, COUNT(*) AS n, SUM(CASE WHEN TRIM(COALESCE(imei,''))<>'' THEN 1 ELSE 0 END) AS con_imei, COUNT(DISTINCT NULLIF(TRIM(COALESCE(imei,'')),'')) AS imei_distinti FROM assistiti GROUP BY st"
+
+          echo "== ddts: stato x collegato(1)/non collegato(0) =="
+          q "SELECT UPPER(TRIM(COALESCE(status,''))) AS st, CASE WHEN TRIM(COALESCE(serial_number,'')) IN ($ACT) THEN 1 ELSE 0 END AS collegato, COUNT(*) AS n FROM ddts GROUP BY st, collegato ORDER BY st, collegato"
+
+          echo "== dispositivi: stato x collegato(1)/non collegato(0) =="
+          q "SELECT LOWER(TRIM(COALESCE(status,''))) AS st, CASE WHEN TRIM(COALESCE(serial_number,'')) IN ($ACT) THEN 1 ELSE 0 END AS collegato, COUNT(*) AS n FROM dispositivi GROUP BY st, collegato ORDER BY st, collegato"
+
+          echo "== copertura assistiti ATTIVI =="
+          q "SELECT (SELECT COUNT(*) FROM assistiti WHERE UPPER(TRIM(COALESCE(status,'')))='ATTIVO') AS attivi, (SELECT COUNT(DISTINCT TRIM(imei)) FROM assistiti WHERE UPPER(TRIM(COALESCE(status,'')))='ATTIVO' AND TRIM(COALESCE(imei,''))<>'') AS imei_attivi, (SELECT COUNT(DISTINCT TRIM(serial_number)) FROM ddts WHERE TRIM(serial_number) IN ($ACT)) AS imei_attivi_con_ddt, (SELECT COUNT(DISTINCT TRIM(serial_number)) FROM dispositivi WHERE TRIM(serial_number) IN ($ACT)) AS imei_attivi_con_dispositivo"
+
+          WHERE_DDT="UPPER(TRIM(COALESCE(status,''))) NOT IN ('INATTIVO','SOSTITUITO') AND TRIM(COALESCE(serial_number,'')) NOT IN ($ACT)"
+          WHERE_DEV="LOWER(TRIM(COALESCE(status,''))) NOT IN ('inattivo','returned') AND TRIM(COALESCE(serial_number,'')) NOT IN ($ACT)"
+          N_DDT=$(num "SELECT COUNT(*) FROM ddts WHERE $WHERE_DDT")
+          N_DEV=$(num "SELECT COUNT(*) FROM dispositivi WHERE $WHERE_DEV")
+          echo "== DA DISATTIVARE: ddts=$N_DDT dispositivi=$N_DEV =="
+
+          if [ "$MODE" != "APPLY" ]; then
+            echo "DRY: nessuna scrittura."
+            exit 0
+          fi
+
+          if [ "$N_DDT" != "$EXP_DDT" ] || [ "$N_DEV" != "$EXP_DEV" ]; then
+            echo "STOP: conteggi diversi dall'atteso (exp_ddt=$EXP_DDT exp_dev=$EXP_DEV). Nessuna scrittura."
+            exit 1
+          fi
+
+          echo "== backup stato precedente =="
+          wrangler d1 execute telemedcare-leads --remote --command "CREATE TABLE IF NOT EXISTS status_backup_20261202 (tbl TEXT, row_id TEXT, old_status TEXT, backed_up_at TEXT DEFAULT (datetime('now')));" > /dev/null
+          wrangler d1 execute telemedcare-leads --remote --command "INSERT INTO status_backup_20261202 (tbl,row_id,old_status) SELECT 'ddts', id, status FROM ddts WHERE $WHERE_DDT;" > /dev/null
+          wrangler d1 execute telemedcare-leads --remote --command "INSERT INTO status_backup_20261202 (tbl,row_id,old_status) SELECT 'dispositivi', id, status FROM dispositivi WHERE $WHERE_DEV;" > /dev/null
+          echo "backup righe: $(num "SELECT COUNT(*) FROM status_backup_20261202")"
+
+          echo "== disattivazione =="
+          wrangler d1 execute telemedcare-leads --remote --command "UPDATE ddts SET status='INATTIVO', updated_at=datetime('now') WHERE $WHERE_DDT;" > /dev/null
+          wrangler d1 execute telemedcare-leads --remote --command "UPDATE dispositivi SET status='inattivo' WHERE $WHERE_DEV;" > /dev/null
+
+          echo "== verifica finale =="
+          q "SELECT UPPER(TRIM(COALESCE(status,''))) AS st, COUNT(*) AS n FROM ddts GROUP BY st ORDER BY st"
+          q "SELECT LOWER(TRIM(COALESCE(status,''))) AS st, COUNT(*) AS n FROM dispositivi GROUP BY st ORDER BY st"
+          echo "DDT non archiviate: $(num "SELECT COUNT(*) FROM ddts WHERE UPPER(TRIM(COALESCE(status,''))) NOT IN ('INATTIVO','SOSTITUITO')")"
+          echo "Dispositivi non inattivi/returned: $(num "SELECT COUNT(*) FROM dispositivi WHERE LOWER(TRIM(COALESCE(status,''))) NOT IN ('inattivo','returned')")"

@@ -1705,7 +1705,7 @@ export const dashboard = `<!DOCTYPE html>
                     <i class="fas fa-mobile-alt text-cyan-500 mr-2"></i>
                     Magazzino Dispositivi SiDLY
                     <span id="devCount" class="ml-3 text-sm bg-cyan-100 text-cyan-700 px-3 py-1 rounded-full font-bold" title="Dispositivi non restituiti">0</span>
-                    <span id="devReturnedCount" class="ml-2 text-xs text-gray-500 font-normal hidden" title="Dispositivi con stato returned: nascosti di default"></span>
+                    <span id="devReturnedCount" class="ml-2 text-xs text-gray-500 font-normal hidden" title="Dispositivi restituiti o inattivi: nascosti di default"></span>
                 </h3>
                 <div class="flex gap-2 flex-wrap">
                     <input type="text" id="searchDev" class="border border-gray-300 rounded-lg px-3 py-2 text-sm w-48" placeholder="🔍 Cerca IMEI / nome..." oninput="filterDevTable()">
@@ -1715,10 +1715,11 @@ export const dashboard = `<!DOCTYPE html>
                         <option value="assigned">Assegnato</option>
                         <option value="active">Attivo</option>
                         <option value="returned">Reso</option>
+                        <option value="inattivo">Inattivo</option>
                     </select>
                     <label class="flex items-center gap-2 px-3 py-2 text-sm text-gray-600 bg-gray-50 border border-gray-200 rounded-lg cursor-pointer select-none">
                         <input type="checkbox" id="showReturnedDev" onchange="filterDevTable()">
-                        Mostra anche restituiti
+                        Mostra anche non attivi
                     </label>
                     <select id="filterDevModello" class="border border-gray-300 rounded-lg px-3 py-2 text-sm" onchange="filterDevTable()">
                         <option value="">Tutti i modelli</option>
@@ -2146,7 +2147,8 @@ export const dashboard = `<!DOCTYPE html>
 
         // Dispositivi restituiti (returned): fuori dal conteggio e dalla lista di default, mai cancellati
         function isDevReturned(d) {
-            return String(d.status || '').trim().toLowerCase() === 'returned';
+            const st = String(d.status || '').trim().toLowerCase();
+            return st === 'returned' || st === 'inattivo';
         }
 
         function updateDevCounters() {
@@ -2154,7 +2156,7 @@ export const dashboard = `<!DOCTYPE html>
             document.getElementById('devCount').textContent = allDevices.length - returned;
             const el = document.getElementById('devReturnedCount');
             if (el) {
-                el.textContent = returned > 0 ? '(+' + returned + ' restituiti)' : '';
+                el.textContent = returned > 0 ? '(+' + returned + ' non attivi)' : '';
                 el.classList.toggle('hidden', returned === 0);
             }
         }
@@ -2168,7 +2170,7 @@ export const dashboard = `<!DOCTYPE html>
                 const matchQ = !q || (d.imei||'').toLowerCase().includes(q) || (d.assegnato_a||'').toLowerCase().includes(q) || (d.model||d.modello||'').toLowerCase().includes(q);
                 const matchSt = !st || String(d.status||'').trim().toLowerCase() === st;
                 const matchMd = !md || (d.model||d.modello||'').toLowerCase().includes(md);
-                const matchRet = !isDevReturned(d) || showReturned || st === 'returned';
+                const matchRet = !isDevReturned(d) || showReturned || st === 'returned' || st === 'inattivo';
                 return matchQ && matchSt && matchMd && matchRet;
             });
             renderDevTable(filtered);
@@ -2187,13 +2189,14 @@ export const dashboard = `<!DOCTYPE html>
                 inventory: ['bg-gray-100 text-gray-600','fa-warehouse','Magazzino'],
                 shipped:   ['bg-yellow-100 text-yellow-700','fa-shipping-fast','Spedito'],
                 returned:  ['bg-red-100 text-red-700','fa-undo','Reso'],
+                inattivo:  ['bg-gray-200 text-gray-600','fa-archive','Inattivo'],
                 unassigned:['bg-orange-100 text-orange-700','fa-box-open','Non assegnato']
             };
             tb.innerHTML = list.map(d => {
                 const modello = d.model || d.modello || '—';
                 const imei = d.imei || d.serial_number || '—';
                 const assigned = d.assegnato_a || d.assegnato_assistito || '';
-                const effectiveStatus = isDevReturned(d) ? 'returned' : (assigned ? 'assigned' : 'unassigned');
+                const effectiveStatus = isDevReturned(d) ? (String(d.status||'').trim().toLowerCase() === 'inattivo' ? 'inattivo' : 'returned') : (assigned ? 'assigned' : 'unassigned');
                 const s = statusMap[effectiveStatus];
                 const ddtDate = d.ddt_date || d.assigned_at;
                 const dtStr = ddtDate ? new Date(ddtDate).toLocaleDateString('it-IT') : '—';
