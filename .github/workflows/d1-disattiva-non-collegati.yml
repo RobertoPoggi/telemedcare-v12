@@ -152,6 +152,19 @@ jobs:
           for d in D:
               if n(d['serial_number']) not in act_imei:
                   out.append('- %s dest=%s seriale=%s stato=%s creata=%s' % (d['numero_ddt'], n(d['destinatario_nome']), n(d['serial_number']) or '(vuoto)', d['status'], d['created_at']))
+          out.append('')
+          out.append('IMEI CON PIU DI UNA DDT (non archiviata) E ASSISTITO ATTIVO ASSOCIATO')
+          from collections import defaultdict
+          by = defaultdict(list)
+          for d in D:
+              if n(d['serial_number']) and (d['status'] or '').strip().upper() not in ('INATTIVO', 'SOSTITUITO'):
+                  by[n(d['serial_number'])].append(d)
+          for imei, L in by.items():
+              if len(L) > 1:
+                  a = [x for x in A if n(x['imei']) == imei]
+                  out.append('- imei=%s assistito=%s' % (imei, ' / '.join('%s %s' % (n(x['nome_assistito']), n(x['cognome_assistito'])) for x in a) or '(nessuno)'))
+                  for d in L:
+                      out.append('    %s dest=%s stato=%s creata=%s' % (d['numero_ddt'], n(d['destinatario_nome']), d['status'], d['created_at']))
           open('/tmp/report.txt', 'w').write('\n'.join(out) + '\n')
           print('righe report:', len(out))
           EOF
