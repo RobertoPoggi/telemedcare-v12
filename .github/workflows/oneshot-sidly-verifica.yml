@@ -65,6 +65,7 @@ jobs:
           python3 - <<'EOF'
           import json, os, subprocess, sys, urllib.request, urllib.error
           BASE = 'https://telemedcare-v12.pages.dev'
+          CRON = os.environ.get('CRON_SECRET', '').strip()  # il secret puo' avere un a capo finale
           MODE = os.environ['MODE']
           AID = os.environ.get('AID', '').strip()
           DA = os.environ.get('DA', '').strip()
@@ -87,14 +88,14 @@ jobs:
           def call(method, path, body=None):
               data = json.dumps(body).encode() if body is not None else None
               req = urllib.request.Request(BASE + path, data=data, method=method, headers={
-                  'X-Cron-Secret': os.environ['CRON_SECRET'], 'Content-Type': 'application/json', 'User-Agent': 'telemedcare-oneshot'})
+                  'X-Cron-Secret': CRON, 'Content-Type': 'application/json', 'User-Agent': 'telemedcare-oneshot'})
               try:
                   with urllib.request.urlopen(req, timeout=170) as r:
                       return r.status, r.read().decode()
               except urllib.error.HTTPError as e:
                   return e.code, e.read().decode()
               except Exception as e:
-                  return 0, 'ERRORE RETE: %s' % e
+                  return 0, 'ERRORE RETE (%s): %s' % (type(e).__name__, str(e).replace(CRON, '***') if CRON else str(e))
 
           def need_aid():
               if not AID.isdigit():
