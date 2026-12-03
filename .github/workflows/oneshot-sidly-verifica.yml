@@ -1,0 +1,222 @@
+name: One-shot - verifica SiDLY / chiusura DDT Cacace (rimuovere dopo l'uso)
+
+# Workflow one-shot, manuale. Rimuovere dopo l'uso.
+# Il log del repository e' PUBBLICO: nel log compaiono solo codici di stato HTTP e conteggi.
+# Tutto il resto (verbali, nomi, IMEI) finisce in un report CIFRATO con la chiave pubblica passata in pub_b64
+# (RSA-OAEP + AES-256-CBC); lo decifra solo chi ha la chiave privata.
+#
+# mode:
+#  RISOLVI       sola lettura D1: assistiti/sidly_sync/sidly_stato/sidly_imei (per risolvere gli assistito_id)
+#  STATO         sola lettura D1: misure/copertura/affidabilita' per un assistito_id
+#  DIAG          GET /api/admin/sidly/diagnosi (sola lettura su SiDLY e DB)
+#  IMPORTA       POST /api/admin/sidly/importa (scrive solo nel DB del CRM) finche' completato, max `rounds` richieste
+#  AFFID         POST /api/admin/sidly/affidabilita (scrive solo nel DB del CRM) finche' completato, max `rounds` richieste
+#  CACACE_DRY    sola lettura: controlla DDT-031-2026 (1 riga, stato 'preparazione')
+#  CACACE_APPLY  porta DDT-031-2026 a CONSEGNATO (backup in status_backup_20261202; si ferma se i controlli non coincidono)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'RISOLVI | STATO | DIAG | IMPORTA | AFFID | CACACE_DRY | CACACE_APPLY'
+        required: true
+        default: 'RISOLVI'
+      pub_b64:
+        description: 'Chiave pubblica RSA (PEM in base64) per cifrare il report'
+        required: true
+      assistito_id:
+        description: 'DIAG/IMPORTA/AFFID/STATO: id assistito'
+        required: false
+        default: ''
+      da:
+        description: 'IMPORTA: data iniziale AAAA-MM-GG'
+        required: false
+        default: ''
+      rounds:
+        description: 'IMPORTA/AFFID: numero massimo di richieste'
+        required: false
+        default: '12'
+
+jobs:
+  oneshot:
+    name: One-shot
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+      MODE: ${{ github.event.inputs.mode }}
+      PUB_B64: ${{ github.event.inputs.pub_b64 }}
+      AID: ${{ github.event.inputs.assistito_id }}
+      DA: ${{ github.event.inputs.da }}
+      ROUNDS: ${{ github.event.inputs.rounds }}
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install wrangler
+        run: npm install -g wrangler@4
+
+      - name: Esegui
+        run: |
+          set -uo pipefail
+          python3 - <<'EOF'
+          import json, os, subprocess, sys, urllib.request, urllib.error
+          BASE = 'https://telemedcare-v12.pages.dev'
+          MODE = os.environ['MODE']
+          AID = os.environ.get('AID', '').strip()
+          DA = os.environ.get('DA', '').strip()
+          ROUNDS = max(1, min(int(os.environ.get('ROUNDS') or '12'), 40))
+          out = []
+          fail = False
+
+          def d1(sql):
+              p = subprocess.run(['wrangler', 'd1', 'execute', 'telemedcare-leads', '--remote', '--json', '--command', sql], capture_output=True, text=True)
+              if p.returncode != 0:
+                  raise RuntimeError('wrangler d1 exit %s' % p.returncode)
+              d = json.loads(p.stdout)
+              return d[0]['results'] if isinstance(d, list) else d['results']
+
+          def d1w(sql):
+              p = subprocess.run(['wrangler', 'd1', 'execute', 'telemedcare-leads', '--remote', '--command', sql], capture_output=True, text=True)
+              if p.returncode != 0:
+                  raise RuntimeError('wrangler d1 (write) exit %s' % p.returncode)
+
+          def call(method, path, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(BASE + path, data=data, method=method, headers={
+                  'X-Cron-Secret': os.environ['CRON_SECRET'], 'Content-Type': 'application/json', 'User-Agent': 'telemedcare-oneshot'})
+              try:
+                  with urllib.request.urlopen(req, timeout=170) as r:
+                      return r.status, r.read().decode()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()
+              except Exception as e:
+                  return 0, 'ERRORE RETE: %s' % e
+
+          def need_aid():
+              if not AID.isdigit():
+                  print('STOP: assistito_id mancante o non valido'); sys.exit(1)
+              return int(AID)
+
+          def stato(aid):
+              rows = d1("SELECT imei FROM assistiti WHERE id=%d" % aid)
+              imei = (rows[0]['imei'] or '').strip() if rows else ''
+              out.append('assistito_id=%d imei_crm=%s' % (aid, imei or '(nessuno)'))
+              prec = d1("SELECT imei, origine, creato_il FROM sidly_imei WHERE assistito_id=%d" % aid)
+              out.append('sidly_imei (precedenti): ' + json.dumps(prec, ensure_ascii=False))
+              out.append('sidly_sync: ' + json.dumps(d1("SELECT * FROM sidly_sync WHERE assistito_id=%d" % aid), ensure_ascii=False))
+              out.append('sidly_stato: ' + json.dumps(d1("SELECT * FROM sidly_stato WHERE assistito_id=%d" % aid), ensure_ascii=False))
+              tutti = ([imei] if imei else []) + [p['imei'] for p in prec]
+              for im in tutti:
+                  r = d1("SELECT COUNT(*) AS misure, MIN(ts) AS da_ts, MAX(ts) AS a_ts, datetime(MIN(ts),'unixepoch') AS da_dt, datetime(MAX(ts),'unixepoch') AS a_dt, SUM(CASE WHEN affid IS NULL THEN 1 ELSE 0 END) AS senza_affid FROM sidly_misure WHERE imei='%s'" % im.replace("'", ''))
+                  out.append('misure imei=%s: %s' % (im, json.dumps(r, ensure_ascii=False)))
+              return tutti
+
+          try:
+              if MODE == 'RISOLVI':
+                  out.append('ASSISTITI')
+                  for r in d1("SELECT a.id, a.codice, a.nome_assistito, a.cognome_assistito, a.imei, a.status, s.sidly_user_id FROM assistiti a LEFT JOIN sidly_sync s ON s.assistito_id=a.id ORDER BY a.id"):
+                      out.append(json.dumps(r, ensure_ascii=False))
+                  out.append('SIDLY_IMEI (precedenti registrati)')
+                  for r in d1("SELECT * FROM sidly_imei ORDER BY assistito_id"):
+                      out.append(json.dumps(r, ensure_ascii=False))
+                  out.append('SIDLY_STATO')
+                  for r in d1("SELECT * FROM sidly_stato ORDER BY assistito_id"):
+                      out.append(json.dumps(r, ensure_ascii=False))
+                  print('RISOLVI: righe report', len(out))
+
+              elif MODE == 'STATO':
+                  stato(need_aid())
+                  print('STATO: righe report', len(out))
+
+              elif MODE == 'DIAG':
+                  aid = need_aid()
+                  q = '/api/admin/sidly/diagnosi?assistito_id=%d' % aid + ('&da=' + DA if DA else '')
+                  st, body = call('GET', q)
+                  print('DIAG: HTTP', st)
+                  out.append('GET %s -> HTTP %s' % (q, st)); out.append(body)
+                  try:
+                      j = json.loads(body)
+                      for s in j.get('sonde', []):
+                          print('  sonda: status', s.get('status'))
+                  except Exception:
+                      pass
+
+              elif MODE == 'IMPORTA':
+                  aid = need_aid()
+                  if not DA:
+                      print('STOP: da mancante'); sys.exit(1)
+                  tot = 0
+                  for i in range(1, ROUNDS + 1):
+                      st, body = call('POST', '/api/admin/sidly/importa', {'assistito_id': aid, 'da': DA, 'conferma_scrittura': True})
+                      out.append('--- richiesta %d: HTTP %s' % (i, st)); out.append(body[:6000])
+                      try:
+                          j = json.loads(body)
+                      except Exception:
+                          j = {}
+                      righe = j.get('righe_scritte') or 0
+                      tot += righe if isinstance(righe, int) else 0
+                      print('IMPORTA richiesta %d: HTTP %s esito=%s completato=%s righe=%s' % (i, st, j.get('esito'), j.get('completato'), righe))
+                      if st != 200 or j.get('esito') == 'errore':
+                          fail = True; break
+                      if j.get('completato'):
+                          break
+                  out.append('TOTALE righe scritte in questa esecuzione: %d' % tot)
+                  print('IMPORTA totale righe scritte:', tot)
+                  stato(aid)
+
+              elif MODE == 'AFFID':
+                  aid = need_aid()
+                  for i in range(1, ROUNDS + 1):
+                      st, body = call('POST', '/api/admin/sidly/affidabilita', {'assistito_id': aid, 'conferma_scrittura': True})
+                      out.append('--- richiesta %d: HTTP %s' % (i, st)); out.append(body[:6000])
+                      try:
+                          j = json.loads(body)
+                      except Exception:
+                          j = {}
+                      avv = j.get('avvisi') or []
+                      print('AFFID richiesta %d: HTTP %s esito=%s completato=%s righe=%s avvisi=%d saltato=%s' % (i, st, j.get('esito'), j.get('completato'), j.get('righe_scritte'), len(avv), 'saltato' in json.dumps(avv)))
+                      if st != 200 or j.get('esito') == 'errore':
+                          fail = True; break
+                      if j.get('completato'):
+                          break
+                  stato(aid)
+
+              elif MODE in ('CACACE_DRY', 'CACACE_APPLY'):
+                  W = "numero_ddt='DDT-031-2026'"
+                  rows = d1("SELECT id, numero_ddt, status, serial_number, destinatario_nome FROM ddts WHERE %s" % W)
+                  n = len(rows)
+                  stt = (rows[0]['status'] or '').strip().lower() if n == 1 else None
+                  seriale_ok = (n == 1 and (rows[0]['serial_number'] or '').strip() == '864866058470732')
+                  print('CACACE: righe DDT-031-2026 =', n, '| stato attuale =', stt, '| seriale atteso =', seriale_ok)
+                  out.append('DDT-031-2026: ' + json.dumps(rows, ensure_ascii=False))
+                  if n != 1 or stt != 'preparazione' or not seriale_ok:
+                      print('STOP: i controlli non coincidono (attesa 1 riga, stato preparazione, seriale atteso). Nessuna scrittura.')
+                      fail = True
+                  elif MODE == 'CACACE_APPLY':
+                      d1w("CREATE TABLE IF NOT EXISTS status_backup_20261202 (tbl TEXT, row_id TEXT, old_status TEXT, backed_up_at TEXT DEFAULT (datetime('now')))")
+                      d1w("INSERT INTO status_backup_20261202 (tbl,row_id,old_status) SELECT 'ddts', id, status FROM ddts WHERE %s AND LOWER(TRIM(status))='preparazione'" % W)
+                      d1w("UPDATE ddts SET status='CONSEGNATO', updated_at=datetime('now') WHERE %s AND LOWER(TRIM(status))='preparazione'" % W)
+                      dopo = d1("SELECT numero_ddt, status FROM ddts WHERE %s" % W)
+                      print('CACACE dopo: righe =', len(dopo), '| stato =', dopo[0]['status'] if dopo else None)
+                      out.append('DOPO: ' + json.dumps(dopo, ensure_ascii=False))
+                      if len(dopo) != 1 or dopo[0]['status'] != 'CONSEGNATO':
+                          fail = True
+              else:
+                  print('STOP: mode sconosciuta'); sys.exit(1)
+          except Exception as e:
+              print('ERRORE:', str(e)[:200]); out.append('ERRORE: %s' % e); fail = True
+
+          open('/tmp/report.txt', 'w').write('\n'.join(out) + '\n')
+          open('/tmp/fail', 'w').write('1' if fail else '0')
+          EOF
+          echo "$PUB_B64" | base64 -d > /tmp/pub.pem
+          K=$(openssl rand -hex 32)
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass pass:"$K" -in /tmp/report.txt -out /tmp/report.enc
+          printf %s "$K" | openssl pkeyutl -encrypt -pubin -inkey /tmp/pub.pem -pkeyopt rsa_padding_mode:oaep -out /tmp/key.enc
+          echo "ENC_KEY_BEGIN"; base64 -w0 /tmp/key.enc; echo; echo "ENC_KEY_END"
+          echo "ENC_DATA_BEGIN"; base64 -w0 /tmp/report.enc; echo; echo "ENC_DATA_END"
+          if [ "$(cat /tmp/fail)" = "1" ]; then echo "ESITO: errore o controllo non superato (vedi report cifrato)"; exit 1; fi

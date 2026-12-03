@@ -22147,6 +22147,23 @@ app.post('/api/admin/sidly/importa', async (c) => {
   return c.json(r.result, r.httpStatus as any)
 })
 
+// POST /api/admin/sidly/affidabilita { assistito_id, conferma_scrittura, prima_di?, imei? } - stesso completamento di hr_q/spo2_q/affid di /api/sidly/storico (affidabilita:true), per l'automazione con X-Cron-Secret.
+// Senza conferma_scrittura:true e' un'anteprima. Scrive solo nel DB del CRM, mai su SiDLY.
+app.post('/api/admin/sidly/affidabilita', async (c) => {
+  if (!c.env?.DB) return c.json({ esito: 'errore', errore: 'Database non configurato' }, 500)
+  let body: any = null
+  try { body = await c.req.json() } catch { body = null }
+  const id = Number(body?.assistito_id)
+  if (!Number.isInteger(id) || id <= 0) return c.json({ esito: 'errore', errore: 'assistito_id non valido' }, 400)
+  const scrive = body?.conferma_scrittura === true && body?.dry_run !== true
+  const imeiPrec = body?.imei !== undefined && body?.imei !== null && String(body.imei).trim() !== '' ? String(body.imei).replace(/\D/g, '') : undefined
+  const { eseguiAffidabilita } = await import('./modules/sidly-telemetria')
+  const ra = await eseguiAffidabilita({ db: c.env.DB, env: c.env as any, assistitoId: id, dryRun: !scrive, imei: imeiPrec,
+    primaDi: body?.prima_di !== undefined && body?.prima_di !== null ? Number(body.prima_di) : undefined })
+  console.log('[SIDLY-AFFID-ADMIN]', JSON.stringify({ assistito_id: id, esito: ra.result.esito, scrive, righe: (ra.result as any).righe_scritte, completato: (ra.result as any).completato }))
+  return c.json(ra.result, ra.httpStatus as any)
+})
+
 // GET /api/sidly/telemetria/stato - stato per assistito (copertura dello storico letto da SiDLY). Sola lettura.
 app.get('/api/sidly/telemetria/stato', async (c) => {
   const guard = checkSessionOrKey(c.req.header('Cookie'), c.req.header('Authorization'), [c.env?.API_KEY, c.env?.ADMIN_SECRET_TOKEN])
@@ -37252,7 +37269,7 @@ app.post('/api/leads/:id/genera-ddt', requireAuth, async (c) => {
         if (vecchioImei && nuovoImei && vecchioImei !== nuovoImei) {
           const { registraSostituzioneImei } = await import('./modules/sidly-telemetria')
           const dTs = Date.parse(`${dataDoc}T00:00:00Z`)
-          const rs = await registraSostituzioneImei(c.env.DB, { assistitoId: Number(existingAssistito.id), vecchio: vecchioImei, nuovo: nuovoImei, daTs: Number.isFinite(dTs) ? Math.floor(dTs / 86400000) * 86400 : undefined, origine: `sostituzione dispositivo (DDT ${dataDoc})` })
+          const rs = await registraSostituzioneImei(c.env.DB, { assistitoId: Number(existingAssistito.id), vecchio: vecchioImei, nuovo: nuovoImei, daTs: Number.isFinite(dTs) ? Math.floor(dTs / 86400000) * 86400 : undefined, origine: `sostituzione ${String(dataDoc).slice(8,10)}/${String(dataDoc).slice(5,7)}/${String(dataDoc).slice(0,4)}` })
           console.log(`[GENERA-DDT] sostituzione IMEI assistito ${existingAssistito.id}:`, JSON.stringify(rs))
         }
       } catch (e: any) { console.warn('[GENERA-DDT] registrazione sostituzione IMEI non riuscita (non bloccante):', String(e?.message || e).slice(0, 160)) }
